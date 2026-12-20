@@ -3951,10 +3951,34 @@ impl<
 	///
 	/// [`get_and_clear_pending_msg_events`]: BaseMessageHandler::get_and_clear_pending_msg_events
 	pub fn broadcast_node_announcement(
+		&self, rgb: [u8; 3], alias: [u8; 32], addresses: Vec<SocketAddress>,
+	) {
+		self.broadcast_node_announcement_with_excess_data(rgb, alias, addresses, Vec::new());
+	}
+
+	/// Broadcasts a `node_announcement` carrying caller-supplied BOLT 1 TLV bytes in
+	/// `excess_data` (for example, post-quantum ML-KEM-768 TLV `65537` and dedicated SHRINCS
+	/// gossip key TLV `65541`).
+	///
+	/// Callers must supply canonical, strictly ascending TLV records that fit comfortably inside
+	/// the 65,535-byte BOLT 1 message frame (`excess_data.len() <= 32_768`); oversized payloads
+	/// are logged and skipped instead of producing an unsendable gossip frame.
+	///
+	/// See [`Self::broadcast_node_announcement`] for full semantics.
+	pub fn broadcast_node_announcement_with_excess_data(
 		&self, rgb: [u8; 3], alias: [u8; 32], mut addresses: Vec<SocketAddress>,
+		excess_data: Vec<u8>,
 	) {
 		if addresses.len() > 100 {
 			panic!("More than half the message size was taken up by public addresses!");
+		}
+		if excess_data.len() > 32_768 {
+			log_error!(
+				self.logger,
+				"Refusing to broadcast node_announcement with oversized excess_data ({} bytes)",
+				excess_data.len()
+			);
+			return;
 		}
 
 		// While all existing nodes handle unsorted addresses just fine, the spec requires that
@@ -3974,7 +3998,7 @@ impl<
 			alias: NodeAlias(alias),
 			addresses,
 			excess_address_data: Vec::new(),
-			excess_data: Vec::new(),
+			excess_data,
 		};
 		let node_announce_sig = match self
 			.node_signer
@@ -5875,5 +5899,37 @@ mod tests {
 		thread_b.join().unwrap();
 		thread_c.join().unwrap();
 		assert!(observed_loop.load(Ordering::Acquire));
+	}
+
+	#[test]
+	fn test_broadcast_node_announcement_with_excess_data() {
+		let cfgs = create_peermgr_cfgs(2);
+		let peers = create_network(2, &cfgs);
+		let (mut fd_0_1, mut fd_1_0) = establish_connection(&peers[0], &peers[1]);
+
+		peers[1].process_events();
+		let data_1_0 = fd_1_0.outbound_data.lock().unwrap().split_off(0);
+		peers[0].read_event(&mut fd_0_1, &data_1_0).unwrap();
+		peers[0].process_events();
+		let _ = fd_0_1.outbound_data.lock().unwrap().split_off(0);
+		let _ = fd_1_0.outbound_data.lock().unwrap().split_off(0);
+
+		// Oversized excess_data is rejected without panicking or emitting bytes.
+		peers[0].broadcast_node_announcement_with_excess_data([0; 3], [0; 32], vec![], vec![0xaa; 32_769]);
+		peers[0].process_events();
+		assert!(fd_0_1.outbound_data.lock().unwrap().is_empty());
+
+		// Valid excess_data (e.g. a TLV record) is signed and broadcast to peers.
+		let sample_tlv = vec![0xfd, 0xff, 0xff, 0x02, 0xca, 0xfe];
+		peers[0].broadcast_node_announcement_with_excess_data(
+			[1, 2, 3],
+			[0x41; 32],
+			vec![],
+			sample_tlv,
+		);
+		peers[0].process_events();
+		let wire = fd_0_1.outbound_data.lock().unwrap().split_off(0);
+		assert!(!wire.is_empty());
+		peers[1].read_event(&mut fd_1_0, &wire).unwrap();
 	}
 }

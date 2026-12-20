@@ -1934,8 +1934,11 @@ impl NodeSigner for TestNodeSigner {
 		unreachable!()
 	}
 
-	fn sign_gossip_message(&self, _msg: msgs::UnsignedGossipMessage) -> Result<Signature, ()> {
-		unreachable!()
+	fn sign_gossip_message(&self, msg: msgs::UnsignedGossipMessage) -> Result<Signature, ()> {
+		let msg_hash = bitcoin::secp256k1::Message::from_digest(
+			bitcoin::hashes::sha256d::Hash::hash(&msg.encode()[..]).to_byte_array(),
+		);
+		Ok(Secp256k1::signing_only().sign_ecdsa(&msg_hash, &self.node_secret))
 	}
 
 	fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
