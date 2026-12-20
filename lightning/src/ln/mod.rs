@@ -14,6 +14,8 @@
 pub mod functional_test_utils;
 
 pub mod chan_utils;
+#[cfg(feature = "pq_channels")]
+pub mod chan_utils_p2mr;
 pub mod channel_keys;
 pub mod channel_state;
 pub mod channelmanager;
