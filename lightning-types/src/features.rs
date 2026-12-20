@@ -1450,10 +1450,10 @@ impl ChannelTypeFeatures {
 				}
 				if allow_fallback_tiers {
 					const LADDER: [ChannelCryptoType; 7] = [
-						ChannelCryptoType::P2mrTripleBagged,
-						ChannelCryptoType::P2mrP521Shrincs,
 						ChannelCryptoType::P2mrHashstoneTree,
+						ChannelCryptoType::P2mrTripleBagged,
 						ChannelCryptoType::P2mrHybrid,
+						ChannelCryptoType::P2mrP521Shrincs,
 						ChannelCryptoType::P2mrShrincs,
 						ChannelCryptoType::P2mrEccP521,
 						ChannelCryptoType::P2mrP521,
@@ -2261,6 +2261,32 @@ mod tests {
 		full_hashstone.set_p2mr_hashstone_p521_optional();
 		full_hashstone.set_p2mr_hashstone_tree_optional();
 
+		assert_eq!(
+			ChannelTypeFeatures::negotiate_for_policy(
+				ChannelCryptoPolicy::HashstonePreferred {
+					preferred: ChannelCryptoType::P2mrHashstoneTree,
+					allow_fallback_tiers: true,
+					allow_classical_fallback: false,
+				},
+				&full_hashstone,
+				&full_hashstone,
+				classical.clone(),
+			),
+			Ok(tree.clone())
+		);
+		assert_eq!(
+			ChannelTypeFeatures::negotiate_for_policy(
+				ChannelCryptoPolicy::HashstonePreferred {
+					preferred: ChannelCryptoType::P2mrHashstoneTree,
+					allow_fallback_tiers: true,
+					allow_classical_fallback: false,
+				},
+				&full_hashstone,
+				&peer_hybrid,
+				classical.clone(),
+			),
+			Ok(hybrid.clone())
+		);
 		assert_eq!(
 			ChannelTypeFeatures::negotiate_for_policy(
 				ChannelCryptoPolicy::HashstonePreferred {
