@@ -79,29 +79,29 @@
 #[cfg(any(feature = "esplora-blocking", feature = "esplora-async"))]
 mod esplora;
 
-#[cfg(all(feature = "_electrum", buggy_electrum_sync))]
+#[cfg(all(feature = "_electrum", any(buggy_electrum_sync, feature = "allow_electrum_sync")))]
 mod electrum;
 
 #[cfg(any(
 	feature = "esplora-blocking",
 	feature = "esplora-async",
-	all(feature = "_electrum", buggy_electrum_sync)
+	all(feature = "_electrum", any(buggy_electrum_sync, feature = "allow_electrum_sync"))
 ))]
 mod common;
 #[cfg(any(
 	feature = "esplora-blocking",
 	feature = "esplora-async",
-	all(feature = "_electrum", buggy_electrum_sync)
+	all(feature = "_electrum", any(buggy_electrum_sync, feature = "allow_electrum_sync"))
 ))]
 mod error;
 #[cfg(any(
 	feature = "esplora-blocking",
 	feature = "esplora-async",
-	all(feature = "_electrum", buggy_electrum_sync)
+	all(feature = "_electrum", any(buggy_electrum_sync, feature = "allow_electrum_sync"))
 ))]
 pub use error::TxSyncError;
 
-#[cfg(all(feature = "_electrum", buggy_electrum_sync))]
+#[cfg(all(feature = "_electrum", any(buggy_electrum_sync, feature = "allow_electrum_sync")))]
 pub use electrum::ElectrumSyncClient;
 #[cfg(any(feature = "esplora-blocking", feature = "esplora-async"))]
 pub use esplora::EsploraSyncClient;

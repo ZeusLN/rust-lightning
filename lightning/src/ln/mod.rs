@@ -14,6 +14,8 @@
 pub mod functional_test_utils;
 
 pub mod chan_utils;
+#[cfg(feature = "pq_channels")]
+pub mod chan_utils_p2mr;
 pub mod channel_keys;
 pub mod channel_state;
 pub mod channelmanager;
@@ -24,6 +26,8 @@ pub mod msgs;
 pub mod onion_payment;
 pub mod our_peer_storage;
 pub mod peer_handler;
+#[cfg(feature = "pq_channels")]
+pub mod pq_channel;
 pub mod script;
 pub mod types;
 
