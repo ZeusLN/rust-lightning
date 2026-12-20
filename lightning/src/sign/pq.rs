@@ -361,6 +361,12 @@ pub trait PqChannelSigner: Send + Sync {
 		&self, role: PqRole, sighash_shrincs: &[u8; 32], force_stateless: bool,
 	) -> Result<PqSignature, ()>;
 
+	/// Previews the `(secp256k1, P-521, SHRINCS)` funding public keys for `new_funding_gen`
+	/// (`> current funding_gen`) without mutating the active funding keypair.
+	fn preview_funding_pubkeys(
+		&self, new_funding_gen: u32,
+	) -> Result<(XOnlyPublicKey, P521PublicKey, ShrincsPublicKey), ()>;
+
 	/// Rotates the funding keypair to `new_funding_gen` (e.g., on channel splice), returning
 	/// the updated [`PqChannelPublicKeys`].
 	fn rotate_funding_gen(&mut self, new_funding_gen: u32) -> Result<PqChannelPublicKeys, ()>;
@@ -639,6 +645,23 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 			bdk_shrincs::sign(sighash_shrincs, HASHCOVER_SHRINCS_CTX, &kp.shrincs_sk, ctr, None)
 				.map_err(|_| ())?;
 		Ok(PqSignature::ShrincsOnly(shrincs))
+	}
+
+	fn preview_funding_pubkeys(
+		&self, new_funding_gen: u32,
+	) -> Result<(XOnlyPublicKey, P521PublicKey, ShrincsPublicKey), ()> {
+		if new_funding_gen <= self.pubkeys.funding_gen {
+			return Err(());
+		}
+		let secp = Secp256k1::signing_only();
+		let next = RoleKeypair::derive(
+			&secp,
+			&self.channel_seed,
+			PqRole::Funding,
+			new_funding_gen,
+			self.structure,
+		)?;
+		Ok((next.secp_xonly, next.p521_pk, next.shrincs_pk))
 	}
 
 	fn rotate_funding_gen(&mut self, new_funding_gen: u32) -> Result<PqChannelPublicKeys, ()> {

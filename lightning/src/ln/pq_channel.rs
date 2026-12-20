@@ -17,8 +17,8 @@ use bitcoin::locktime::absolute::LockTime;
 use bitcoin::script::ScriptBuf;
 use bitcoin::secp256k1::XOnlyPublicKey;
 use bitcoin::sighash::TapSighashType;
-use bitcoin::transaction::{OutPoint, Transaction, TxOut};
-use bitcoin::{Amount, Sequence, Txid};
+use bitcoin::transaction::{OutPoint, Transaction, TxIn, TxOut, Version};
+use bitcoin::{Amount, Sequence, Txid, Witness};
 
 use crate::ln::chan_utils::HTLCOutputInCommitment;
 use crate::ln::chan_utils_p2mr::{
@@ -27,7 +27,8 @@ use crate::ln::chan_utils_p2mr::{
 	build_witness_2of2, p2mr_sighash_p521, p2mr_sighash_secp, p2mr_sighash_shrincs,
 	pq_commitment_obscure_factor, revocation_hash_from_secret, BuiltPqCommitmentTransaction,
 	P2mrLeaf, P521PublicKey, PqChannelMode, PqCommitmentOutputKind, PqCommitmentParams,
-	PqFundingTree, PqSignature, ShrincsPublicKey, PQ_MAX_WIRE_HTLCS,
+	PqFundingTree, PqSignature, ShrincsPublicKey, P521_PUBLIC_KEY_SIZE, PQ_MAX_WIRE_HTLCS,
+	SHRINCS_PUBLIC_KEY_SIZE,
 };
 use crate::ln::msgs::DecodeError;
 use crate::ln::types::ChannelId;
@@ -58,6 +59,15 @@ pub const PQ_MSG_COMMITMENT_SIGNED: u16 = 33011;
 pub const PQ_MSG_REVOKE_AND_ACK: u16 = 33013;
 /// Custom message ID for `pq_closing_signed`.
 pub const PQ_MSG_CLOSING_SIGNED: u16 = 33015;
+/// Custom message ID for `pq_splice_init` (Milestone M5 splicing + `funding_gen` rotation).
+pub const PQ_MSG_SPLICE_INIT: u16 = 33017;
+/// Custom message ID for `pq_splice_ack`.
+pub const PQ_MSG_SPLICE_ACK: u16 = 33019;
+/// Custom message ID for `pq_splice_locked`.
+pub const PQ_MSG_SPLICE_LOCKED: u16 = 33021;
+/// Recommended remaining stateful SHRINCS signature threshold below which nodes should
+/// proactively initiate a 0-sat key-rotation splice before stateful trees deplete.
+pub const DEFAULT_SHRINCS_ROTATION_THRESHOLD: u64 = 32;
 
 /// Wire payload for `pq_open_channel` (`33001`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,7 +177,55 @@ pub struct PqClosingSignedMsg {
 	pub signature: Vec<u8>,
 }
 
-/// Envelope over all experimental PQ channel wire messages (`33001..=33015`).
+/// Wire payload for `pq_splice_init` (`33017`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqSpliceInitMsg {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// Target funding key rotation generation (must equal `current_funding_gen + 1`).
+	pub new_funding_gen: u32,
+	/// Signed funding balance delta in satoshis for the initiator (`0` for pure key rotation,
+	/// positive for splice-in, negative for splice-out).
+	pub relative_satoshis: i64,
+	/// Target feerate in satoshis per 1,000 weight units for the splice transaction.
+	pub funding_feerate_per_kw: u32,
+	/// Initiator's next-generation secp256k1 x-only funding pubkey.
+	pub new_funding_secp: XOnlyPublicKey,
+	/// Initiator's next-generation Hashstone P-521 packed66 funding pubkey.
+	pub new_funding_p521: P521PublicKey,
+	/// Initiator's next-generation 48-byte SHRINCS funding pubkey.
+	pub new_funding_shrincs: ShrincsPublicKey,
+}
+
+/// Wire payload for `pq_splice_ack` (`33019`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqSpliceAckMsg {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// Echoed target funding key rotation generation (`current_funding_gen + 1`).
+	pub new_funding_gen: u32,
+	/// Responder's next-generation secp256k1 x-only funding pubkey.
+	pub new_funding_secp: XOnlyPublicKey,
+	/// Responder's next-generation Hashstone P-521 packed66 funding pubkey.
+	pub new_funding_p521: P521PublicKey,
+	/// Responder's next-generation 48-byte SHRINCS funding pubkey.
+	pub new_funding_shrincs: ShrincsPublicKey,
+}
+
+/// Wire payload for `pq_splice_locked` (`33021`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqSpliceLockedMsg {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// Locked funding key rotation generation (`current_funding_gen + 1`).
+	pub new_funding_gen: u32,
+	/// New confirmed/broadcast funding outpoint (`vout = 0` on the splice transaction).
+	pub new_funding_outpoint: OutPoint,
+	/// Sender's wire-encoded [`PqSignature`] spending the old funding outpoint into the splice tx.
+	pub splice_tx_signature: Vec<u8>,
+}
+
+/// Envelope over all experimental PQ channel wire messages (`33001..=33021`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PqWireMessage {
 	/// `pq_open_channel` (`33001`).
@@ -186,6 +244,12 @@ pub enum PqWireMessage {
 	RevokeAndAck(PqRevokeAndAckMsg),
 	/// `pq_closing_signed` (`33015`).
 	ClosingSigned(PqClosingSignedMsg),
+	/// `pq_splice_init` (`33017`).
+	SpliceInit(PqSpliceInitMsg),
+	/// `pq_splice_ack` (`33019`).
+	SpliceAck(PqSpliceAckMsg),
+	/// `pq_splice_locked` (`33021`).
+	SpliceLocked(PqSpliceLockedMsg),
 }
 
 fn write_bytes_u16<W: Writer>(w: &mut W, data: &[u8]) -> Result<(), crate::io::Error> {
@@ -264,6 +328,29 @@ impl Writeable for PqWireMessage {
 				m.fee_satoshis.write(w)?;
 				write_bytes_u16(w, &m.signature)?;
 			},
+			PqWireMessage::SpliceInit(m) => {
+				m.channel_id.write(w)?;
+				m.new_funding_gen.write(w)?;
+				w.write_all(&m.relative_satoshis.to_be_bytes())?;
+				m.funding_feerate_per_kw.write(w)?;
+				m.new_funding_secp.serialize().write(w)?;
+				w.write_all(&m.new_funding_p521)?;
+				w.write_all(&m.new_funding_shrincs)?;
+			},
+			PqWireMessage::SpliceAck(m) => {
+				m.channel_id.write(w)?;
+				m.new_funding_gen.write(w)?;
+				m.new_funding_secp.serialize().write(w)?;
+				w.write_all(&m.new_funding_p521)?;
+				w.write_all(&m.new_funding_shrincs)?;
+			},
+			PqWireMessage::SpliceLocked(m) => {
+				m.channel_id.write(w)?;
+				m.new_funding_gen.write(w)?;
+				m.new_funding_outpoint.txid.write(w)?;
+				m.new_funding_outpoint.vout.write(w)?;
+				write_bytes_u16(w, &m.splice_tx_signature)?;
+			},
 		}
 		Ok(())
 	}
@@ -280,6 +367,9 @@ impl WireType for PqWireMessage {
 			PqWireMessage::CommitmentSigned(_) => PQ_MSG_COMMITMENT_SIGNED,
 			PqWireMessage::RevokeAndAck(_) => PQ_MSG_REVOKE_AND_ACK,
 			PqWireMessage::ClosingSigned(_) => PQ_MSG_CLOSING_SIGNED,
+			PqWireMessage::SpliceInit(_) => PQ_MSG_SPLICE_INIT,
+			PqWireMessage::SpliceAck(_) => PQ_MSG_SPLICE_ACK,
+			PqWireMessage::SpliceLocked(_) => PQ_MSG_SPLICE_LOCKED,
 		}
 	}
 }
@@ -397,6 +487,61 @@ impl PqWireMessage {
 					channel_id,
 					fee_satoshis,
 					signature,
+				})
+			},
+			PQ_MSG_SPLICE_INIT => {
+				let channel_id = Readable::read(r)?;
+				let new_funding_gen = Readable::read(r)?;
+				let mut rel_bytes = [0u8; 8];
+				r.read_exact(&mut rel_bytes)?;
+				let relative_satoshis = i64::from_be_bytes(rel_bytes);
+				let funding_feerate_per_kw = Readable::read(r)?;
+				let secp_bytes: [u8; 32] = Readable::read(r)?;
+				let new_funding_secp =
+					XOnlyPublicKey::from_slice(&secp_bytes).map_err(|_| DecodeError::InvalidValue)?;
+				let mut new_funding_p521 = [0u8; P521_PUBLIC_KEY_SIZE];
+				r.read_exact(&mut new_funding_p521)?;
+				let mut new_funding_shrincs = [0u8; SHRINCS_PUBLIC_KEY_SIZE];
+				r.read_exact(&mut new_funding_shrincs)?;
+				PqWireMessage::SpliceInit(PqSpliceInitMsg {
+					channel_id,
+					new_funding_gen,
+					relative_satoshis,
+					funding_feerate_per_kw,
+					new_funding_secp,
+					new_funding_p521,
+					new_funding_shrincs,
+				})
+			},
+			PQ_MSG_SPLICE_ACK => {
+				let channel_id = Readable::read(r)?;
+				let new_funding_gen = Readable::read(r)?;
+				let secp_bytes: [u8; 32] = Readable::read(r)?;
+				let new_funding_secp =
+					XOnlyPublicKey::from_slice(&secp_bytes).map_err(|_| DecodeError::InvalidValue)?;
+				let mut new_funding_p521 = [0u8; P521_PUBLIC_KEY_SIZE];
+				r.read_exact(&mut new_funding_p521)?;
+				let mut new_funding_shrincs = [0u8; SHRINCS_PUBLIC_KEY_SIZE];
+				r.read_exact(&mut new_funding_shrincs)?;
+				PqWireMessage::SpliceAck(PqSpliceAckMsg {
+					channel_id,
+					new_funding_gen,
+					new_funding_secp,
+					new_funding_p521,
+					new_funding_shrincs,
+				})
+			},
+			PQ_MSG_SPLICE_LOCKED => {
+				let channel_id = Readable::read(r)?;
+				let new_funding_gen = Readable::read(r)?;
+				let txid: Txid = Readable::read(r)?;
+				let vout: u32 = Readable::read(r)?;
+				let splice_tx_signature = read_bytes_u16(r)?;
+				PqWireMessage::SpliceLocked(PqSpliceLockedMsg {
+					channel_id,
+					new_funding_gen,
+					new_funding_outpoint: OutPoint { txid, vout },
+					splice_tx_signature,
 				})
 			},
 			_ => return Ok(None),
@@ -547,6 +692,53 @@ pub struct HolderForceCloseBundle {
 	pub htlc_txs: Vec<Transaction>,
 }
 
+/// Pending PQ splice negotiation state held while signing a splice transaction
+/// spending the active funding outpoint into generation `funding_gen + 1`.
+#[derive(Clone, Debug)]
+struct PendingPqSplice {
+	new_funding_gen: u32,
+	relative_satoshis: i64,
+	initiator_is_local: bool,
+	new_funding_satoshis: u64,
+	local_new_secp: XOnlyPublicKey,
+	local_new_p521: P521PublicKey,
+	local_new_shrincs: ShrincsPublicKey,
+	remote_new_keys: Option<(XOnlyPublicKey, P521PublicKey, ShrincsPublicKey)>,
+	new_funding_tree: Option<PqFundingTree>,
+	local_splice_sig: Option<(OutPoint, PqSignature)>,
+}
+
+/// Builds an unsigned PQ splice transaction spending `old_funding_outpoint` (input 0) plus any
+/// optional `extra_inputs` (e.g., splice-in funding inputs) into output 0 = `new_funding_spk`
+/// (`new_funding_satoshis`) plus any optional `extra_outputs` (e.g., splice-out / change).
+pub fn build_pq_splice_transaction(
+	old_funding_outpoint: OutPoint, new_funding_satoshis: u64, new_funding_spk: ScriptBuf,
+	extra_inputs: &[TxIn], extra_outputs: &[TxOut],
+) -> Transaction {
+	let mut input = Vec::with_capacity(1 + extra_inputs.len());
+	input.push(TxIn {
+		previous_output: old_funding_outpoint,
+		script_sig: ScriptBuf::new(),
+		sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+		witness: Witness::new(),
+	});
+	input.extend_from_slice(extra_inputs);
+
+	let mut output = Vec::with_capacity(1 + extra_outputs.len());
+	output.push(TxOut {
+		value: Amount::from_sat(new_funding_satoshis),
+		script_pubkey: new_funding_spk,
+	});
+	output.extend_from_slice(extra_outputs);
+
+	Transaction {
+		version: Version::TWO,
+		lock_time: LockTime::ZERO,
+		input,
+		output,
+	}
+}
+
 /// Full Hashcover `0xc0` P2MR + TRUC v3 channel state machine & integrated on-chain monitor.
 pub struct PqChannelState<S: PqChannelSigner> {
 	/// Channel identifier.
@@ -590,6 +782,7 @@ pub struct PqChannelState<S: PqChannelSigner> {
 	pending_remote_snapshots: HashMap<u64, PqCommitmentSnapshot>,
 	/// Revoked remote commitments + revealed secrets for instant breach justice!
 	pub revoked_remote_commitments: HashMap<u64, RevokedRemoteCommitment>,
+	pending_splice: Option<PendingPqSplice>,
 }
 
 impl<S: PqChannelSigner> PqChannelState<S> {
@@ -660,6 +853,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			remote_revocation_hashes: new_hash_map(),
 			pending_remote_snapshots: new_hash_map(),
 			revoked_remote_commitments: new_hash_map(),
+			pending_splice: None,
 		};
 		Ok((state, msg))
 	}
@@ -723,6 +917,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			remote_revocation_hashes,
 			pending_remote_snapshots: new_hash_map(),
 			revoked_remote_commitments: new_hash_map(),
+			pending_splice: None,
 		};
 		Ok((state, accept))
 	}
@@ -762,6 +957,383 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 	/// Returns remaining stateful SHRINCS signatures on the active funding key.
 	pub fn shrincs_funding_remaining(&self) -> Option<u64> {
 		self.signer.funding_remaining()
+	}
+
+	/// Returns `true` when this channel's SHRINCS funding key is operating in stateless
+	/// fallback mode (`None`) or has `<= threshold` compact stateful signatures remaining,
+	/// signalling that a key-rotation splice (`funding_gen + 1`) should be initiated.
+	///
+	/// Always returns `false` for stateless-only modes without a SHRINCS path (`EccP521`, `PureP521`).
+	pub fn needs_funding_key_rotation(&self, threshold: u64) -> bool {
+		if !self.mode.has_shrincs_path() {
+			return false;
+		}
+		match self.shrincs_funding_remaining() {
+			None => true,
+			Some(remaining) => remaining <= threshold,
+		}
+	}
+
+	/// Returns `true` if a PQ splice negotiation is currently in progress.
+	pub fn has_pending_splice(&self) -> bool {
+		self.pending_splice.is_some()
+	}
+
+	/// Aborts an uncommitted PQ splice without modifying active funding keys or balances.
+	pub fn abort_pq_splice(&mut self) {
+		self.pending_splice = None;
+	}
+
+	fn compute_splice_balances(
+		&self, relative_satoshis: i64, initiator_is_local: bool,
+	) -> Result<(u64, u64, u64), PqChannelError> {
+		let new_funding_sat = if relative_satoshis >= 0 {
+			self.funding_satoshis
+				.checked_add(relative_satoshis as u64)
+				.ok_or(PqChannelError::InsufficientBalance)?
+		} else {
+			self.funding_satoshis
+				.checked_sub(relative_satoshis.unsigned_abs())
+				.ok_or(PqChannelError::InsufficientBalance)?
+		};
+		let min_funding = self.local_dust_limit_sat.max(self.remote_dust_limit_sat).max(546);
+		if new_funding_sat < min_funding {
+			return Err(PqChannelError::InsufficientBalance);
+		}
+		let delta_msat = relative_satoshis
+			.checked_mul(1000)
+			.ok_or(PqChannelError::InsufficientBalance)?;
+		let initiator_is_opener = initiator_is_local == self.is_opener;
+		let apply_delta = |bal: u64| -> Result<u64, PqChannelError> {
+			if delta_msat >= 0 {
+				bal.checked_add(delta_msat as u64).ok_or(PqChannelError::InsufficientBalance)
+			} else {
+				bal.checked_sub(delta_msat.unsigned_abs()).ok_or(PqChannelError::InsufficientBalance)
+			}
+		};
+		let (new_opener_msat, new_accepter_msat) = if initiator_is_opener {
+			(apply_delta(self.snapshot.opener_msat)?, self.snapshot.accepter_msat)
+		} else {
+			(self.snapshot.opener_msat, apply_delta(self.snapshot.accepter_msat)?)
+		};
+		Ok((new_funding_sat, new_opener_msat, new_accepter_msat))
+	}
+
+	/// Initiates a Milestone M5 PQ splice (0-sat pure key rotation, splice-in, or splice-out)
+	/// targeting `funding_gen + 1` without mutating the active funding keypair until lock.
+	pub fn initiate_pq_splice(
+		&mut self, relative_satoshis: i64, funding_feerate_per_kw: u32,
+	) -> Result<PqSpliceInitMsg, PqChannelError> {
+		if self.phase != PqChannelPhase::Normal || !self.snapshot.htlcs.is_empty() {
+			return Err(PqChannelError::InvalidState(
+				"channel must be quiescent with no active HTLCs to splice",
+			));
+		}
+		if self.pending_splice.is_some() {
+			return Err(PqChannelError::InvalidState("splice already in progress"));
+		}
+		let new_funding_gen = self
+			.funding_gen()
+			.checked_add(1)
+			.ok_or(PqChannelError::InvalidState("funding_gen overflow"))?;
+		let (new_funding_satoshis, _, _) = self.compute_splice_balances(relative_satoshis, true)?;
+		let (local_new_secp, local_new_p521, local_new_shrincs) = self
+			.signer
+			.preview_funding_pubkeys(new_funding_gen)
+			.map_err(|_| PqChannelError::SignerError)?;
+		self.pending_splice = Some(PendingPqSplice {
+			new_funding_gen,
+			relative_satoshis,
+			initiator_is_local: true,
+			new_funding_satoshis,
+			local_new_secp,
+			local_new_p521,
+			local_new_shrincs,
+			remote_new_keys: None,
+			new_funding_tree: None,
+			local_splice_sig: None,
+		});
+		Ok(PqSpliceInitMsg {
+			channel_id: self.channel_id,
+			new_funding_gen,
+			relative_satoshis,
+			funding_feerate_per_kw,
+			new_funding_secp: local_new_secp,
+			new_funding_p521: local_new_p521,
+			new_funding_shrincs: local_new_shrincs,
+		})
+	}
+
+	/// Processes an inbound `pq_splice_init` (`33017`) and returns `pq_splice_ack` (`33019`).
+	pub fn receive_pq_splice_init(
+		&mut self, msg: &PqSpliceInitMsg,
+	) -> Result<PqSpliceAckMsg, PqChannelError> {
+		if msg.channel_id != self.channel_id {
+			return Err(PqChannelError::InvalidState("channel_id mismatch"));
+		}
+		if self.phase != PqChannelPhase::Normal || !self.snapshot.htlcs.is_empty() {
+			return Err(PqChannelError::InvalidState(
+				"channel must be quiescent with no active HTLCs to splice",
+			));
+		}
+		if self.pending_splice.is_some() {
+			return Err(PqChannelError::InvalidState("splice already in progress"));
+		}
+		let expected_gen = self
+			.funding_gen()
+			.checked_add(1)
+			.ok_or(PqChannelError::InvalidState("funding_gen overflow"))?;
+		if msg.new_funding_gen != expected_gen {
+			return Err(PqChannelError::InvalidState("unexpected splice funding_gen"));
+		}
+		let (new_funding_satoshis, _, _) =
+			self.compute_splice_balances(msg.relative_satoshis, false)?;
+		let (local_new_secp, local_new_p521, local_new_shrincs) = self
+			.signer
+			.preview_funding_pubkeys(expected_gen)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let new_funding_tree = build_funding_tree(
+			self.mode,
+			&local_new_shrincs,
+			&msg.new_funding_shrincs,
+			&local_new_secp,
+			&msg.new_funding_secp,
+			&local_new_p521,
+			&msg.new_funding_p521,
+		);
+		self.pending_splice = Some(PendingPqSplice {
+			new_funding_gen: expected_gen,
+			relative_satoshis: msg.relative_satoshis,
+			initiator_is_local: false,
+			new_funding_satoshis,
+			local_new_secp,
+			local_new_p521,
+			local_new_shrincs,
+			remote_new_keys: Some((
+				msg.new_funding_secp,
+				msg.new_funding_p521,
+				msg.new_funding_shrincs,
+			)),
+			new_funding_tree: Some(new_funding_tree),
+			local_splice_sig: None,
+		});
+		Ok(PqSpliceAckMsg {
+			channel_id: self.channel_id,
+			new_funding_gen: expected_gen,
+			new_funding_secp: local_new_secp,
+			new_funding_p521: local_new_p521,
+			new_funding_shrincs: local_new_shrincs,
+		})
+	}
+
+	/// Processes `pq_splice_ack` (`33019`) on the initiator side, locking in the next-generation
+	/// 2-of-2 P2MR funding tree.
+	pub fn receive_pq_splice_ack(
+		&mut self, msg: &PqSpliceAckMsg,
+	) -> Result<PqFundingTree, PqChannelError> {
+		if msg.channel_id != self.channel_id {
+			return Err(PqChannelError::InvalidState("channel_id mismatch"));
+		}
+		let pending = self
+			.pending_splice
+			.as_mut()
+			.ok_or(PqChannelError::InvalidState("no pending splice"))?;
+		if !pending.initiator_is_local || pending.remote_new_keys.is_some() {
+			return Err(PqChannelError::InvalidState("not awaiting splice_ack"));
+		}
+		if msg.new_funding_gen != pending.new_funding_gen {
+			return Err(PqChannelError::InvalidState("splice_ack funding_gen mismatch"));
+		}
+		let new_funding_tree = build_funding_tree(
+			self.mode,
+			&pending.local_new_shrincs,
+			&msg.new_funding_shrincs,
+			&pending.local_new_secp,
+			&msg.new_funding_secp,
+			&pending.local_new_p521,
+			&msg.new_funding_p521,
+		);
+		pending.remote_new_keys =
+			Some((msg.new_funding_secp, msg.new_funding_p521, msg.new_funding_shrincs));
+		pending.new_funding_tree = Some(new_funding_tree.clone());
+		Ok(new_funding_tree)
+	}
+
+	/// Signs input 0 of the splice transaction (spending the current P2MR funding outpoint into
+	/// the new generation's P2MR funding outpoint) and returns `(unsigned_tx, pq_splice_locked)`.
+	///
+	/// `spent_extra_outputs` must correspond 1-to-1 with `extra_inputs` for BIP 342 sighash.
+	pub fn sign_pq_splice_tx(
+		&mut self, extra_inputs: &[TxIn], extra_outputs: &[TxOut], spent_extra_outputs: &[TxOut],
+	) -> Result<(Transaction, PqSpliceLockedMsg), PqChannelError> {
+		if extra_inputs.len() != spent_extra_outputs.len() {
+			return Err(PqChannelError::InvalidState(
+				"extra_inputs and spent_extra_outputs length mismatch",
+			));
+		}
+		let (new_funding_gen, new_funding_satoshis, new_spk) = {
+			let pending = self
+				.pending_splice
+				.as_ref()
+				.ok_or(PqChannelError::InvalidState("no pending splice"))?;
+			let new_tree = pending
+				.new_funding_tree
+				.as_ref()
+				.ok_or(PqChannelError::InvalidState("splice_ack not yet received"))?;
+			(
+				pending.new_funding_gen,
+				pending.new_funding_satoshis,
+				new_tree.tree.script_pubkey.clone(),
+			)
+		};
+		let old_outpoint =
+			self.funding_outpoint.ok_or(PqChannelError::InvalidState("funding outpoint unset"))?;
+		let old_tree = self.funding_tree()?;
+		let tx = build_pq_splice_transaction(
+			old_outpoint,
+			new_funding_satoshis,
+			new_spk,
+			extra_inputs,
+			extra_outputs,
+		);
+		let new_funding_outpoint = OutPoint { txid: tx.compute_txid(), vout: 0 };
+		let cached_sig = self
+			.pending_splice
+			.as_ref()
+			.and_then(|p| p.local_splice_sig.as_ref())
+			.and_then(|(op, sig)| if *op == new_funding_outpoint { Some(sig.clone()) } else { None });
+		let sig = match cached_sig {
+			Some(sig) => sig,
+			None => {
+				let mut spent = Vec::with_capacity(1 + spent_extra_outputs.len());
+				spent.push(self.funding_txout()?);
+				spent.extend_from_slice(spent_extra_outputs);
+				let (sh_secp, sh_p521, sh_shrincs) =
+					Self::sighashes_for_leaf(&tx, &spent, &old_tree.pqc_leaf)?;
+				let sig = self
+					.signer
+					.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+					.map_err(|_| PqChannelError::SignerError)?;
+				if let Some(pending) = self.pending_splice.as_mut() {
+					pending.local_splice_sig = Some((new_funding_outpoint, sig.clone()));
+				}
+				sig
+			},
+		};
+		Ok((
+			tx,
+			PqSpliceLockedMsg {
+				channel_id: self.channel_id,
+				new_funding_gen,
+				new_funding_outpoint,
+				splice_tx_signature: sig.to_wire_bytes(),
+			},
+		))
+	}
+
+	/// Verifies the counterparty's `pq_splice_locked` (`33021`), witnesses input 0 of the splice
+	/// transaction, and atomically rotates funding keys to `funding_gen + 1`, updating the
+	/// funding outpoint, capacity, and channel balance snapshot.
+	pub fn finalize_and_lock_pq_splice(
+		&mut self, remote_locked: &PqSpliceLockedMsg, extra_inputs: &[TxIn],
+		extra_outputs: &[TxOut], spent_extra_outputs: &[TxOut],
+	) -> Result<Transaction, PqChannelError> {
+		if remote_locked.channel_id != self.channel_id {
+			return Err(PqChannelError::InvalidState("channel_id mismatch"));
+		}
+		if extra_inputs.len() != spent_extra_outputs.len() {
+			return Err(PqChannelError::InvalidState(
+				"extra_inputs and spent_extra_outputs length mismatch",
+			));
+		}
+		if !self.snapshot.htlcs.is_empty() {
+			return Err(PqChannelError::InvalidState("cannot lock splice with active HTLCs"));
+		}
+		let pending = self
+			.pending_splice
+			.clone()
+			.ok_or(PqChannelError::InvalidState("no pending splice"))?;
+		let (remote_new_secp, remote_new_p521, remote_new_shrincs) = pending
+			.remote_new_keys
+			.ok_or(PqChannelError::InvalidState("splice_ack not yet received"))?;
+		let new_tree = pending
+			.new_funding_tree
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("splice_ack not yet received"))?;
+		if remote_locked.new_funding_gen != pending.new_funding_gen {
+			return Err(PqChannelError::InvalidState("splice_locked funding_gen mismatch"));
+		}
+
+		let old_outpoint =
+			self.funding_outpoint.ok_or(PqChannelError::InvalidState("funding outpoint unset"))?;
+		let old_tree = self.funding_tree()?;
+		let mut tx = build_pq_splice_transaction(
+			old_outpoint,
+			pending.new_funding_satoshis,
+			new_tree.tree.script_pubkey.clone(),
+			extra_inputs,
+			extra_outputs,
+		);
+		let expected_new_outpoint = OutPoint { txid: tx.compute_txid(), vout: 0 };
+		if remote_locked.new_funding_outpoint != expected_new_outpoint {
+			return Err(PqChannelError::InvalidState("splice_locked outpoint mismatch"));
+		}
+
+		let mut spent = Vec::with_capacity(1 + spent_extra_outputs.len());
+		spent.push(self.funding_txout()?);
+		spent.extend_from_slice(spent_extra_outputs);
+		let (sh_secp, sh_p521, sh_shrincs) =
+			Self::sighashes_for_leaf(&tx, &spent, &old_tree.pqc_leaf)?;
+
+		let remote_old_keys = self
+			.remote_pubkeys
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+		let remote_sig =
+			PqSignature::from_wire_bytes(self.mode, &remote_locked.splice_tx_signature, false)
+				.map_err(|_| PqChannelError::InvalidSignature("malformed splice tx signature"))?;
+		if !verify_pq_signature(
+			self.mode,
+			&remote_old_keys.funding_secp,
+			&remote_old_keys.funding_p521,
+			&remote_old_keys.funding_shrincs,
+			&sh_secp,
+			&sh_p521,
+			&sh_shrincs,
+			&remote_sig,
+		) {
+			return Err(PqChannelError::InvalidSignature("splice tx signature verification failed"));
+		}
+
+		let local_sig = match pending.local_splice_sig.as_ref() {
+			Some((op, sig)) if *op == expected_new_outpoint => sig.clone(),
+			_ => self
+				.signer
+				.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+				.map_err(|_| PqChannelError::SignerError)?,
+		};
+		let (sig_first, sig_second) =
+			if old_tree.local_first { (&local_sig, &remote_sig) } else { (&remote_sig, &local_sig) };
+		tx.input[0].witness = build_witness_2of2(&old_tree.pqc_leaf, sig_first, sig_second, &[])
+			.map_err(PqChannelError::InvalidState)?;
+
+		let (_, new_opener_msat, new_accepter_msat) =
+			self.compute_splice_balances(pending.relative_satoshis, pending.initiator_is_local)?;
+
+		// Atomically advance to the next funding generation.
+		self.rotate_funding_keys(
+			pending.new_funding_gen,
+			remote_new_secp,
+			remote_new_p521,
+			remote_new_shrincs,
+			expected_new_outpoint,
+			pending.new_funding_satoshis,
+		)?;
+		self.snapshot.opener_msat = new_opener_msat;
+		self.snapshot.accepter_msat = new_accepter_msat;
+		self.pending_splice = None;
+
+		Ok(tx)
 	}
 
 	/// Builds the 2-of-2 Hashcover / Hashstone `0xc0` funding output tree (`OP_2 <32B>`).
@@ -2435,5 +3007,139 @@ mod tests {
 				verify_p2mr_witness_for_mode(mode, false, &close_tx, &funding_txout, &ordered, &[]);
 			}
 		}
+	}
+
+	#[test]
+	fn pq_splice_protocol_rotates_funding_gen_and_updates_balances() {
+		// Depth 2 = 4 stateful funding signatures so we trigger low-counter rotation quickly.
+		let (mut alice, mut bob, _, _) = open_connected_pair(2);
+		assert_eq!(alice.funding_gen(), 0);
+		assert_eq!(alice.shrincs_funding_remaining(), Some(3));
+		assert!(alice.needs_funding_key_rotation(DEFAULT_SHRINCS_ROTATION_THRESHOLD));
+		assert!(!alice.needs_funding_key_rotation(2));
+
+		// 1. 0-sat pure key-rotation splice (gen 0 -> gen 1) with wire roundtrips.
+		let init0 = alice.initiate_pq_splice(0, 1000).unwrap();
+		assert!(alice.has_pending_splice());
+		let mut init_wire = Vec::new();
+		PqWireMessage::SpliceInit(init0.clone()).write(&mut init_wire).unwrap();
+		let decoded_init = match PqWireMessage::read_for_type(PQ_MSG_SPLICE_INIT, &mut &init_wire[..])
+			.unwrap()
+			.unwrap()
+		{
+			PqWireMessage::SpliceInit(m) => m,
+			_ => panic!("expected SpliceInit"),
+		};
+		assert_eq!(decoded_init, init0);
+
+		let ack0 = bob.receive_pq_splice_init(&decoded_init).unwrap();
+		let mut ack_wire = Vec::new();
+		PqWireMessage::SpliceAck(ack0.clone()).write(&mut ack_wire).unwrap();
+		let decoded_ack = match PqWireMessage::read_for_type(PQ_MSG_SPLICE_ACK, &mut &ack_wire[..])
+			.unwrap()
+			.unwrap()
+		{
+			PqWireMessage::SpliceAck(m) => m,
+			_ => panic!("expected SpliceAck"),
+		};
+		assert_eq!(decoded_ack, ack0);
+
+		let new_tree_a = alice.receive_pq_splice_ack(&decoded_ack).unwrap();
+		assert_eq!(new_tree_a.tree.script_pubkey.len(), 34);
+
+		// Snapshot old keys/txout to verify the signed splice tx witness against gen-0 funding.
+		let old_funding_txout = alice.funding_txout().unwrap();
+		let old_tree = alice.funding_tree().unwrap();
+		let old_a_keys = alice.signer.pubkeys().role_keys(PqRole::Funding);
+		let old_b_keys = bob.signer.pubkeys().role_keys(PqRole::Funding);
+		let old_ordered = if old_tree.local_first {
+			[(old_a_keys.0.clone(), old_a_keys.1.clone(), old_a_keys.2.clone()), (old_b_keys.0.clone(), old_b_keys.1.clone(), old_b_keys.2.clone())]
+		} else {
+			[(old_b_keys.0.clone(), old_b_keys.1.clone(), old_b_keys.2.clone()), (old_a_keys.0.clone(), old_a_keys.1.clone(), old_a_keys.2.clone())]
+		};
+
+		let (_, locked_b) = bob.sign_pq_splice_tx(&[], &[], &[]).unwrap();
+		let (_, locked_a) = alice.sign_pq_splice_tx(&[], &[], &[]).unwrap();
+		let mut locked_wire = Vec::new();
+		PqWireMessage::SpliceLocked(locked_b.clone()).write(&mut locked_wire).unwrap();
+		let decoded_locked_b = match PqWireMessage::read_for_type(
+			PQ_MSG_SPLICE_LOCKED,
+			&mut &locked_wire[..],
+		)
+		.unwrap()
+		.unwrap()
+		{
+			PqWireMessage::SpliceLocked(m) => m,
+			_ => panic!("expected SpliceLocked"),
+		};
+		assert_eq!(decoded_locked_b, locked_b);
+
+		let splice_tx_a = alice.finalize_and_lock_pq_splice(&decoded_locked_b, &[], &[], &[]).unwrap();
+		let splice_tx_b = bob.finalize_and_lock_pq_splice(&locked_a, &[], &[], &[]).unwrap();
+		assert_eq!(splice_tx_a.compute_txid(), splice_tx_b.compute_txid());
+		assert_eq!(alice.funding_gen(), 1);
+		assert_eq!(bob.funding_gen(), 1);
+		assert_eq!(alice.shrincs_funding_remaining(), Some(4)); // refreshed to full capacity!
+		assert_eq!(bob.shrincs_funding_remaining(), Some(4));
+		assert!(!alice.has_pending_splice());
+
+		// Cryptographically verify input 0 witness on the splice tx against old gen-0 P2MR script.
+		let old_refs = [
+			(&old_ordered[0].0, &old_ordered[0].1, &old_ordered[0].2),
+			(&old_ordered[1].0, &old_ordered[1].1, &old_ordered[1].2),
+		];
+		verify_p2mr_witness_for_mode(
+			PqChannelMode::Hybrid,
+			false,
+			&splice_tx_a,
+			&old_funding_txout,
+			&old_refs,
+			&[],
+		);
+
+		// 2. Splice-in (+200,000 sats) across gen 1 -> gen 2, then verify post-splice coop close.
+		let init1 = alice.initiate_pq_splice(200_000, 1000).unwrap();
+		let ack1 = bob.receive_pq_splice_init(&init1).unwrap();
+		alice.receive_pq_splice_ack(&ack1).unwrap();
+		let (_, locked_b1) = bob.sign_pq_splice_tx(&[], &[], &[]).unwrap();
+		let (_, locked_a1) = alice.sign_pq_splice_tx(&[], &[], &[]).unwrap();
+		alice.finalize_and_lock_pq_splice(&locked_b1, &[], &[], &[]).unwrap();
+		bob.finalize_and_lock_pq_splice(&locked_a1, &[], &[], &[]).unwrap();
+
+		assert_eq!(alice.funding_gen(), 2);
+		assert_eq!(alice.funding_satoshis, 1_200_000);
+		assert_eq!(alice.snapshot.opener_msat, 1_100_000_000);
+		assert_eq!(bob.funding_satoshis, 1_200_000);
+		assert_eq!(bob.snapshot.opener_msat, 1_100_000_000);
+
+		// Abort path leaves state untouched; over-splicing out is rejected.
+		let _ = alice.initiate_pq_splice(-100_000, 1000).unwrap();
+		assert!(alice.has_pending_splice());
+		alice.abort_pq_splice();
+		assert!(!alice.has_pending_splice());
+		assert_eq!(alice.funding_gen(), 2);
+		assert_eq!(
+			alice.initiate_pq_splice(-5_000_000, 1000),
+			Err(PqChannelError::InsufficientBalance)
+		);
+
+		// Cooperative close on gen-2 funding outpoint succeeds and verifies!
+		let alice_spk = p2mr_script_pubkey(&[0x01; 32]);
+		let bob_spk = p2mr_script_pubkey(&[0x02; 32]);
+		let close_b = bob.sign_closing_tx(500, alice_spk.clone(), bob_spk.clone()).unwrap();
+		let close_tx = alice.finalize_closing_tx(alice_spk, bob_spk, &close_b).unwrap();
+		let g2_txout = alice.funding_txout().unwrap();
+		let g2_tree = alice.funding_tree().unwrap();
+		let g2_a = alice.signer.pubkeys().role_keys(PqRole::Funding);
+		let g2_b = bob.signer.pubkeys().role_keys(PqRole::Funding);
+		let g2_ordered = if g2_tree.local_first { [g2_a, g2_b] } else { [g2_b, g2_a] };
+		verify_p2mr_witness_for_mode(
+			PqChannelMode::Hybrid,
+			false,
+			&close_tx,
+			&g2_txout,
+			&g2_ordered,
+			&[],
+		);
 	}
 }
