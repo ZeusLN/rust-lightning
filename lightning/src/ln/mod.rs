@@ -26,6 +26,8 @@ pub mod msgs;
 pub mod onion_payment;
 pub mod our_peer_storage;
 pub mod peer_handler;
+#[cfg(feature = "pq_channels")]
+pub mod pq_channel;
 pub mod script;
 pub mod types;
 

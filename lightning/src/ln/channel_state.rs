@@ -534,6 +534,20 @@ impl ChannelDetails {
 		self.short_channel_id.or(self.outbound_scid_alias)
 	}
 
+	/// Classifies this channel's funding and commitment cryptographic format into the canonical
+	/// [`crate::types::features::ChannelCryptoType`].
+	pub fn channel_crypto_type(&self) -> crate::types::features::ChannelCryptoType {
+		self.channel_type
+			.as_ref()
+			.map(|ct| ct.channel_crypto_type())
+			.unwrap_or(crate::types::features::ChannelCryptoType::P2wsh)
+	}
+
+	/// Returns true when this channel uses zero-fee TRUC v3 commitments with P2A anchors.
+	pub fn is_truc(&self) -> bool {
+		self.channel_type.as_ref().map(|ct| ct.is_truc()).unwrap_or(false)
+	}
+
 	/// Gets the funding output for this channel, if available.
 	///
 	/// When a channel is spliced, this continues to refer to the original funding output (which
