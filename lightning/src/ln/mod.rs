@@ -28,6 +28,10 @@ pub mod our_peer_storage;
 pub mod peer_handler;
 #[cfg(feature = "pq_channels")]
 pub mod pq_channel;
+#[cfg(feature = "pq_p2p")]
+pub mod pq_onion;
+#[cfg(feature = "pq_p2p")]
+pub mod pq_transport;
 pub mod script;
 pub mod types;
 
