@@ -149,6 +149,187 @@ impl<T: CustomMessageHandler + ?Sized, C: Deref<Target = T>> CustomMessageHandle
 	}
 }
 
+/// Wrapper message type emitted by [`CompositeCustomMessageHandler`] to multiplex two
+/// [`CustomMessageHandler`] implementations on a single [`PeerManager`].
+#[derive(Debug)]
+#[cfg_attr(any(test, feature = "_test_utils"), derive(PartialEq, Eq))]
+pub enum CompositeCustomMessage<A, B> {
+	/// A custom message belonging to the first handler.
+	First(A),
+	/// A custom message belonging to the second handler.
+	Second(B),
+}
+
+impl<A: wire::Type, B: wire::Type> wire::Type for CompositeCustomMessage<A, B> {
+	fn type_id(&self) -> u16 {
+		match self {
+			CompositeCustomMessage::First(a) => a.type_id(),
+			CompositeCustomMessage::Second(b) => b.type_id(),
+		}
+	}
+}
+
+impl<A: Writeable, B: Writeable> Writeable for CompositeCustomMessage<A, B> {
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		match self {
+			CompositeCustomMessage::First(a) => a.write(writer),
+			CompositeCustomMessage::Second(b) => b.write(writer),
+		}
+	}
+}
+
+/// Composes two [`CustomMessageHandler`] implementations so they can run side-by-side on the
+/// same [`PeerManager`] (for example, `LiquidityManager` and `PqChannelManager`).
+pub struct CompositeCustomMessageHandler<A: CustomMessageHandler, B: CustomMessageHandler> {
+	/// First custom message handler (tried first on decode).
+	pub first: A,
+	/// Second custom message handler (tried if `first` returns `Ok(None)`).
+	pub second: B,
+}
+
+impl<A: CustomMessageHandler, B: CustomMessageHandler> CompositeCustomMessageHandler<A, B> {
+	/// Creates a new composite handler combining `first` and `second`.
+	pub fn new(first: A, second: B) -> Self {
+		Self { first, second }
+	}
+}
+
+impl<A: CustomMessageHandler, B: CustomMessageHandler> wire::CustomMessageReader
+	for CompositeCustomMessageHandler<A, B>
+{
+	type CustomMessage = CompositeCustomMessage<A::CustomMessage, B::CustomMessage>;
+
+	fn read<R: crate::util::ser::LengthLimitedRead>(
+		&self, message_type: u16, buffer: &mut R,
+	) -> Result<Option<Self::CustomMessage>, msgs::DecodeError> {
+		if let Some(msg) = self.first.read(message_type, buffer)? {
+			return Ok(Some(CompositeCustomMessage::First(msg)));
+		}
+		if let Some(msg) = self.second.read(message_type, buffer)? {
+			return Ok(Some(CompositeCustomMessage::Second(msg)));
+		}
+		Ok(None)
+	}
+}
+
+impl<A: CustomMessageHandler, B: CustomMessageHandler> CustomMessageHandler
+	for CompositeCustomMessageHandler<A, B>
+{
+	fn handle_custom_message(
+		&self, msg: Self::CustomMessage, sender_node_id: PublicKey,
+	) -> Result<(), LightningError> {
+		match msg {
+			CompositeCustomMessage::First(a) => self.first.handle_custom_message(a, sender_node_id),
+			CompositeCustomMessage::Second(b) => {
+				self.second.handle_custom_message(b, sender_node_id)
+			},
+		}
+	}
+
+	fn get_and_clear_pending_msg(&self) -> Vec<(PublicKey, Self::CustomMessage)> {
+		let mut out: Vec<(PublicKey, Self::CustomMessage)> = self
+			.first
+			.get_and_clear_pending_msg()
+			.into_iter()
+			.map(|(pk, msg)| (pk, CompositeCustomMessage::First(msg)))
+			.collect();
+		out.extend(
+			self.second
+				.get_and_clear_pending_msg()
+				.into_iter()
+				.map(|(pk, msg)| (pk, CompositeCustomMessage::Second(msg))),
+		);
+		out
+	}
+
+	fn peer_disconnected(&self, their_node_id: PublicKey) {
+		self.first.peer_disconnected(their_node_id);
+		self.second.peer_disconnected(their_node_id);
+	}
+
+	fn peer_connected(
+		&self, their_node_id: PublicKey, msg: &Init, inbound: bool,
+	) -> Result<(), ()> {
+		self.first.peer_connected(their_node_id, msg, inbound)?;
+		self.second.peer_connected(their_node_id, msg, inbound)
+	}
+
+	fn provided_node_features(&self) -> NodeFeatures {
+		self.first.provided_node_features() | self.second.provided_node_features()
+	}
+
+	fn provided_init_features(&self, their_node_id: PublicKey) -> InitFeatures {
+		self.first.provided_init_features(their_node_id)
+			| self.second.provided_init_features(their_node_id)
+	}
+}
+
+/// Wraps an optional [`CustomMessageHandler`], acting as a no-op when `None`.
+///
+/// Useful with [`CompositeCustomMessageHandler`] so a node can keep a single `PeerManager` type
+/// whether or not an optional subsystem (such as `PqChannelManager`) is enabled on a network.
+pub struct OptionalCustomMessageHandler<T: CustomMessageHandler>(pub Option<T>);
+
+impl<T: CustomMessageHandler> wire::CustomMessageReader for OptionalCustomMessageHandler<T> {
+	type CustomMessage = T::CustomMessage;
+
+	fn read<R: crate::util::ser::LengthLimitedRead>(
+		&self, message_type: u16, buffer: &mut R,
+	) -> Result<Option<Self::CustomMessage>, msgs::DecodeError> {
+		match &self.0 {
+			Some(inner) => inner.read(message_type, buffer),
+			None => Ok(None),
+		}
+	}
+}
+
+impl<T: CustomMessageHandler> CustomMessageHandler for OptionalCustomMessageHandler<T> {
+	fn handle_custom_message(
+		&self, msg: Self::CustomMessage, sender_node_id: PublicKey,
+	) -> Result<(), LightningError> {
+		match &self.0 {
+			Some(inner) => inner.handle_custom_message(msg, sender_node_id),
+			None => Ok(()),
+		}
+	}
+
+	fn get_and_clear_pending_msg(&self) -> Vec<(PublicKey, Self::CustomMessage)> {
+		match &self.0 {
+			Some(inner) => inner.get_and_clear_pending_msg(),
+			None => Vec::new(),
+		}
+	}
+
+	fn peer_disconnected(&self, their_node_id: PublicKey) {
+		if let Some(inner) = &self.0 {
+			inner.peer_disconnected(their_node_id);
+		}
+	}
+
+	fn peer_connected(
+		&self, their_node_id: PublicKey, msg: &Init, inbound: bool,
+	) -> Result<(), ()> {
+		match &self.0 {
+			Some(inner) => inner.peer_connected(their_node_id, msg, inbound),
+			None => Ok(()),
+		}
+	}
+
+	fn provided_node_features(&self) -> NodeFeatures {
+		match &self.0 {
+			Some(inner) => inner.provided_node_features(),
+			None => NodeFeatures::empty(),
+		}
+	}
+
+	fn provided_init_features(&self, their_node_id: PublicKey) -> InitFeatures {
+		match &self.0 {
+			Some(inner) => inner.provided_init_features(their_node_id),
+			None => InitFeatures::empty(),
+		}
+	}
+}
+
 /// A dummy struct which implements `RoutingMessageHandler` without storing any routing information
 /// or doing any processing. You can provide one of these as the route_handler in a MessageHandler.
 pub struct IgnoringMessageHandler {}
@@ -1159,6 +1340,9 @@ pub struct PeerManager<
 	node_signer: NS,
 	our_node_id: NodeId,
 
+	#[cfg(feature = "pq_p2p")]
+	pq_transport_keypair: FairRwLock<Option<crate::ln::pq_transport::PqTransportKeypair>>,
+
 	logger: L,
 	secp_ctx: Secp256k1<secp256k1::SignOnly>,
 }
@@ -1377,8 +1561,46 @@ impl<
 			logger,
 			our_node_id: NodeId::from_pubkey(&our_node_pubkey),
 			node_signer,
+			#[cfg(feature = "pq_p2p")]
+			pq_transport_keypair: FairRwLock::new(None),
 			secp_ctx,
 		}
+	}
+
+	/// Configures or clears this node's static ML-KEM-768 transport keypair for hybrid
+	/// post-quantum BOLT 8 (`0x01`) inbound handshakes and `option_pq_transport_mlkem` /
+	/// `option_pq_onion_mlkem` feature advertisement.
+	///
+	/// Inbound connections on the same TCP port automatically dispatch classical (`0x00`) and
+	/// hybrid PQ (`0x01`) handshakes based on the Act 1 version byte.
+	#[cfg(feature = "pq_p2p")]
+	pub fn set_pq_transport_keypair(
+		&self, keypair: Option<crate::ln::pq_transport::PqTransportKeypair>,
+	) {
+		*self.pq_transport_keypair.write().unwrap() = keypair;
+	}
+
+	/// Returns this node's configured 1,184-byte static ML-KEM-768 encapsulation key, if enabled.
+	#[cfg(feature = "pq_p2p")]
+	pub fn pq_transport_encapsulation_key(
+		&self,
+	) -> Option<[u8; crate::ln::pq_transport::MLKEM768_EK_LEN]> {
+		self.pq_transport_keypair
+			.read()
+			.unwrap()
+			.as_ref()
+			.map(|kp| kp.encapsulation_key_bytes())
+	}
+
+	/// Returns `Some(true)` if the connected peer negotiated hybrid PQNoise (`0x01`) transport,
+	/// `Some(false)` if it negotiated classical BOLT 8 (`0x00`), or `None` if not connected.
+	#[cfg(feature = "pq_p2p")]
+	pub fn peer_uses_pq_transport(&self, their_node_id: &PublicKey) -> Option<bool> {
+		let peers = self.peers.read().unwrap();
+		let descriptor = self.node_id_to_descriptor.lock().unwrap().get(their_node_id).cloned()?;
+		let peer_mutex = peers.get(&descriptor)?;
+		let peer = peer_mutex.lock().unwrap();
+		Some(peer.channel_encryptor.is_pq_transport())
 	}
 
 	/// Returns a list of [`PeerDetails`] for connected peers that have completed the initial
@@ -1444,12 +1666,27 @@ impl<
 			.expect("You broke SHA-256!")
 	}
 
+	#[cfg(feature = "pq_p2p")]
+	fn get_ephemeral_bytes(&self) -> [u8; 32] {
+		let mut ephemeral_hash = self.ephemeral_key_midstate.clone();
+		let counter = self.peer_counter.next();
+		ephemeral_hash.input(&counter.to_le_bytes());
+		Sha256::from_engine(ephemeral_hash).to_byte_array()
+	}
+
 	fn init_features(&self, their_node_id: PublicKey) -> InitFeatures {
-		self.message_handler.chan_handler.provided_init_features(their_node_id)
+		#[allow(unused_mut)]
+		let mut features = self.message_handler.chan_handler.provided_init_features(their_node_id)
 			| self.message_handler.route_handler.provided_init_features(their_node_id)
 			| self.message_handler.onion_message_handler.provided_init_features(their_node_id)
 			| self.message_handler.custom_message_handler.provided_init_features(their_node_id)
-			| self.message_handler.send_only_message_handler.provided_init_features(their_node_id)
+			| self.message_handler.send_only_message_handler.provided_init_features(their_node_id);
+		#[cfg(feature = "pq_p2p")]
+		if self.pq_transport_keypair.read().unwrap().is_some() {
+			features.set_pq_transport_mlkem_optional();
+			features.set_pq_onion_mlkem_optional();
+		}
+		features
 	}
 
 	/// Indicates a new outbound connection has been established to a node with the given `node_id`
@@ -1475,6 +1712,75 @@ impl<
 			PeerChannelEncryptor::new_outbound(their_node_id.clone(), self.get_ephemeral_key());
 		let res = peer_encryptor.get_act_one(&self.secp_ctx).to_vec();
 		let pending_read_buffer = [0; 50].to_vec(); // Noise act two is 50 bytes
+
+		let mut peers = self.peers.write().unwrap();
+		match peers.entry(descriptor) {
+			hash_map::Entry::Occupied(_) => {
+				debug_assert!(false, "PeerManager driver duplicated descriptors!");
+				Err(PeerHandleError {})
+			},
+			hash_map::Entry::Vacant(e) => {
+				e.insert(Mutex::new(Peer {
+					channel_encryptor: peer_encryptor,
+					their_node_id: None,
+					their_features: None,
+					their_socket_address: remote_network_address,
+
+					pending_outbound_buffer: VecDeque::new(),
+					pending_outbound_buffer_first_msg_offset: 0,
+					gossip_broadcast_buffer: VecDeque::new(),
+					awaiting_write_event: false,
+					sent_pause_read: false,
+
+					pending_read_buffer,
+					pending_read_buffer_pos: 0,
+					pending_read_is_header: false,
+					stashed_read_data: None,
+					stashed_gossip_msg: None,
+					stashed_read_processing: false,
+					msgs_handled_since_process_events: 0,
+
+					sync_status: InitSyncTracker::NoSyncRequested,
+
+					msgs_sent_since_pong: 0,
+					awaiting_pong_timer_tick_intervals: 0,
+					received_message_since_timer_tick: false,
+					sent_gossip_timestamp_filter: false,
+
+					received_channel_gossip_since_backlogged: false,
+					inbound_connection: false,
+
+					message_batch: None,
+				}));
+				Ok(res)
+			},
+		}
+	}
+
+	/// Indicates a new outbound connection using hybrid secp256k1 + ML-KEM-768 BOLT 8 (`0x01`)
+	/// transport to a peer whose validated 1,184-byte static ML-KEM-768 encapsulation key is
+	/// `their_mlkem_ek`.
+	///
+	/// Returns the 2,322-byte hybrid PQ Act 1 payload to write to the socket immediately.
+	#[cfg(feature = "pq_p2p")]
+	pub fn new_outbound_connection_pq(
+		&self, their_node_id: PublicKey,
+		their_mlkem_ek: [u8; crate::ln::pq_transport::MLKEM768_EK_LEN], descriptor: Descriptor,
+		remote_network_address: Option<SocketAddress>,
+	) -> Result<Vec<u8>, PeerHandleError> {
+		let mut peer_encryptor = PeerChannelEncryptor::new_outbound_pq(
+			their_node_id,
+			their_mlkem_ek,
+			self.get_ephemeral_key(),
+		)
+		.map_err(|_| PeerHandleError {})?;
+		let encaps_seed = self.get_ephemeral_bytes();
+		let eph_kem_d = self.get_ephemeral_bytes();
+		let eph_kem_z = self.get_ephemeral_bytes();
+		let res = peer_encryptor
+			.get_pq_act_one(&encaps_seed, eph_kem_d, eph_kem_z)
+			.map_err(|_| PeerHandleError {})?;
+		let pending_read_buffer = vec![0; crate::ln::pq_transport::PQ_ACT_TWO_LEN];
 
 		let mut peers = self.peers.write().unwrap();
 		match peers.entry(descriptor) {
@@ -2024,22 +2330,89 @@ impl<
 					let next_step = peer.channel_encryptor.get_noise_step();
 					match next_step {
 						NextNoiseStep::ActOne => {
-							let res = peer.channel_encryptor.process_act_one_with_keys(
-								&peer.pending_read_buffer[..],
-								&self.node_signer,
-								self.get_ephemeral_key(),
-								&self.secp_ctx,
-							);
-							let act_two = try_potential_handleerror!(peer, res).to_vec();
-							peer.pending_outbound_buffer.push_back(act_two);
-							peer.pending_read_buffer = [0; 66].to_vec(); // act three is 66 bytes long
+							#[cfg(feature = "pq_p2p")]
+							if !peer.channel_encryptor.is_pq_in_progress()
+								&& peer.pending_read_buffer.len() == 50
+								&& peer.pending_read_buffer[0]
+									== crate::ln::pq_transport::HANDSHAKE_VERSION_PQ_MLKEM768
+							{
+								let pq_kp = self.pq_transport_keypair.read().unwrap().clone();
+								if let Some(our_mlkem) = pq_kp {
+									let res = peer
+										.channel_encryptor
+										.upgrade_inbound_to_pq(&self.node_signer, our_mlkem);
+									try_potential_handleerror!(peer, res);
+									peer.pending_read_buffer
+										.resize(crate::ln::pq_transport::PQ_ACT_ONE_LEN, 0);
+									peer.pending_read_buffer_pos = 50;
+									continue;
+								}
+							}
+							#[cfg(feature = "pq_p2p")]
+							if peer.channel_encryptor.is_pq_in_progress() {
+								let eph_encaps_seed = self.get_ephemeral_bytes();
+								let res = peer.channel_encryptor.process_pq_act_one_with_keys(
+									&peer.pending_read_buffer[..],
+									&self.node_signer,
+									self.get_ephemeral_key(),
+									&eph_encaps_seed,
+								);
+								let act_two = try_potential_handleerror!(peer, res);
+								peer.pending_outbound_buffer.push_back(act_two);
+								peer.pending_read_buffer =
+									vec![0; crate::ln::pq_transport::PQ_ACT_THREE_LEN];
+							} else {
+								let res = peer.channel_encryptor.process_act_one_with_keys(
+									&peer.pending_read_buffer[..],
+									&self.node_signer,
+									self.get_ephemeral_key(),
+									&self.secp_ctx,
+								);
+								let act_two = try_potential_handleerror!(peer, res).to_vec();
+								peer.pending_outbound_buffer.push_back(act_two);
+								peer.pending_read_buffer = [0; 66].to_vec(); // act three is 66 bytes long
+							}
+							#[cfg(not(feature = "pq_p2p"))]
+							{
+								let res = peer.channel_encryptor.process_act_one_with_keys(
+									&peer.pending_read_buffer[..],
+									&self.node_signer,
+									self.get_ephemeral_key(),
+									&self.secp_ctx,
+								);
+								let act_two = try_potential_handleerror!(peer, res).to_vec();
+								peer.pending_outbound_buffer.push_back(act_two);
+								peer.pending_read_buffer = [0; 66].to_vec(); // act three is 66 bytes long
+							}
 						},
 						NextNoiseStep::ActTwo => {
-							let res = peer
-								.channel_encryptor
-								.process_act_two(&peer.pending_read_buffer[..], &self.node_signer);
-							let (act_three, their_node_id) = try_potential_handleerror!(peer, res);
-							peer.pending_outbound_buffer.push_back(act_three.to_vec());
+							#[cfg(feature = "pq_p2p")]
+							let (act_three, their_node_id) =
+								if peer.channel_encryptor.is_pq_in_progress() {
+									let res = peer.channel_encryptor.process_pq_act_two(
+										&peer.pending_read_buffer[..],
+										&self.node_signer,
+									);
+									try_potential_handleerror!(peer, res)
+								} else {
+									let res = peer.channel_encryptor.process_act_two(
+										&peer.pending_read_buffer[..],
+										&self.node_signer,
+									);
+									let (act_three, node_id) =
+										try_potential_handleerror!(peer, res);
+									(act_three.to_vec(), node_id)
+								};
+							#[cfg(not(feature = "pq_p2p"))]
+							let (act_three, their_node_id) = {
+								let res = peer.channel_encryptor.process_act_two(
+									&peer.pending_read_buffer[..],
+									&self.node_signer,
+								);
+								let (act_three, node_id) = try_potential_handleerror!(peer, res);
+								(act_three.to_vec(), node_id)
+							};
+							peer.pending_outbound_buffer.push_back(act_three);
 							peer.pending_read_buffer = [0; 18].to_vec(); // Message length header is 18 bytes
 							peer.pending_read_is_header = true;
 
@@ -2058,10 +2431,25 @@ impl<
 							self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;
 						},
 						NextNoiseStep::ActThree => {
-							let res = peer
-								.channel_encryptor
-								.process_act_three(&peer.pending_read_buffer[..]);
-							let their_node_id = try_potential_handleerror!(peer, res);
+							#[cfg(feature = "pq_p2p")]
+							let their_node_id = if peer.channel_encryptor.is_pq_in_progress() {
+								let res = peer
+									.channel_encryptor
+									.process_pq_act_three(&peer.pending_read_buffer[..]);
+								try_potential_handleerror!(peer, res)
+							} else {
+								let res = peer
+									.channel_encryptor
+									.process_act_three(&peer.pending_read_buffer[..]);
+								try_potential_handleerror!(peer, res)
+							};
+							#[cfg(not(feature = "pq_p2p"))]
+							let their_node_id = {
+								let res = peer
+									.channel_encryptor
+									.process_act_three(&peer.pending_read_buffer[..]);
+								try_potential_handleerror!(peer, res)
+							};
 							peer.pending_read_buffer = [0; 18].to_vec(); // Message length header is 18 bytes
 							peer.pending_read_is_header = true;
 							peer.set_their_node_id(their_node_id);
@@ -3985,11 +4373,17 @@ impl<
 		// addresses be sorted for future compatibility.
 		addresses.sort_by_key(|addr| addr.get_id());
 
-		let features = self.message_handler.chan_handler.provided_node_features()
+		#[allow(unused_mut)]
+		let mut features = self.message_handler.chan_handler.provided_node_features()
 			| self.message_handler.route_handler.provided_node_features()
 			| self.message_handler.onion_message_handler.provided_node_features()
 			| self.message_handler.custom_message_handler.provided_node_features()
 			| self.message_handler.send_only_message_handler.provided_node_features();
+		#[cfg(feature = "pq_p2p")]
+		if self.pq_transport_keypair.read().unwrap().is_some() {
+			features.set_pq_transport_mlkem_optional();
+			features.set_pq_onion_mlkem_optional();
+		}
 		let announcement = msgs::UnsignedNodeAnnouncement {
 			features,
 			timestamp: self.last_node_announcement_serial.fetch_add(1, Ordering::AcqRel),

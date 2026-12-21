@@ -382,6 +382,25 @@ impl PqPeerChannelEncryptor {
 		matches!(self.state, PqNoiseState::Finished { .. })
 	}
 
+	pub(crate) fn next_noise_step(&self) -> crate::ln::peer_channel_encryptor::NextNoiseStep {
+		use crate::ln::peer_channel_encryptor::NextNoiseStep;
+		match self.state {
+			PqNoiseState::OutboundPreActOne { .. } | PqNoiseState::InboundPreActOne { .. } => {
+				NextNoiseStep::ActOne
+			},
+			PqNoiseState::OutboundPostActOne { .. } => NextNoiseStep::ActTwo,
+			PqNoiseState::InboundPostActTwo { .. } => NextNoiseStep::ActThree,
+			PqNoiseState::Finished { .. } => NextNoiseStep::NoiseComplete,
+		}
+	}
+
+	pub(crate) fn finished_transport_keys(&self) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+		match self.state {
+			PqNoiseState::Finished { sk, rk, sck, .. } => Some((sk, rk, sck)),
+			_ => None,
+		}
+	}
+
 	/// Produces Act 1 (`2,322` bytes) on the outbound side.
 	///
 	/// `encaps_seed` must be 32 fresh random bytes; `eph_kem_d` and `eph_kem_z`

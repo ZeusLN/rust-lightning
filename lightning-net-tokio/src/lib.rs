@@ -485,6 +485,89 @@ where
 	}
 }
 
+/// Process incoming messages and feed outgoing messages on the provided socket using hybrid
+/// post-quantum secp256k1 + ML-KEM-768 BOLT 8 (`0x01`) transport to a peer whose validated
+/// 1,184-byte static ML-KEM-768 encapsulation key is `their_mlkem_ek`.
+#[cfg(feature = "pq_p2p")]
+pub fn setup_outbound_pq<PM: Deref + 'static + Send + Sync + Clone>(
+	peer_manager: PM, their_node_id: PublicKey,
+	their_mlkem_ek: [u8; lightning::ln::pq_transport::MLKEM768_EK_LEN], stream: StdTcpStream,
+) -> impl std::future::Future<Output = ()>
+where
+	PM::Target: APeerManager<Descriptor = SocketDescriptor>,
+{
+	let remote_addr = get_addr_from_stream(&stream);
+	let (reader, mut write_receiver, read_receiver, us) = Connection::new(stream);
+	#[cfg(test)]
+	let last_us = Arc::clone(&us);
+	let handle_opt = if let Ok(initial_send) = peer_manager.as_ref().new_outbound_connection_pq(
+		their_node_id,
+		their_mlkem_ek,
+		SocketDescriptor::new(Arc::clone(&us)),
+		remote_addr,
+	) {
+		let handle = tokio::spawn(async move {
+			let send_fut = async {
+				let mut written = 0usize;
+				while written < initial_send.len() {
+					let sent = SocketDescriptor::new(Arc::clone(&us))
+						.send_data(&initial_send[written..], true);
+					if sent == 0 {
+						if write_receiver.recv().await.is_none() {
+							peer_manager
+								.as_ref()
+								.socket_disconnected(&SocketDescriptor::new(Arc::clone(&us)));
+							return Err(());
+						}
+					} else {
+						written += sent;
+					}
+				}
+				Ok(())
+			};
+			let timeout_send_fut = tokio::time::timeout(Duration::from_millis(500), send_fut);
+			if let Ok(Ok(())) = timeout_send_fut.await {
+				Connection::schedule_read(peer_manager, us, reader, read_receiver, write_receiver)
+					.await;
+			}
+		});
+		Some(handle)
+	} else {
+		None
+	};
+
+	async move {
+		if let Some(handle) = handle_opt {
+			if let Err(e) = handle.await {
+				assert!(e.is_cancelled());
+			} else {
+				#[cfg(test)]
+				debug_assert!(Arc::try_unwrap(last_us).is_ok());
+			}
+		}
+	}
+}
+
+/// Shorthand for `TcpStream::connect(addr)` followed by [`setup_outbound_pq`] to establish a
+/// live hybrid secp256k1 + ML-KEM-768 BOLT 8 (`0x01`) TCP connection.
+#[cfg(feature = "pq_p2p")]
+pub async fn connect_outbound_pq<PM: Deref + 'static + Send + Sync + Clone>(
+	peer_manager: PM, their_node_id: PublicKey,
+	their_mlkem_ek: [u8; lightning::ln::pq_transport::MLKEM768_EK_LEN], addr: SocketAddr,
+) -> Option<impl std::future::Future<Output = ()>>
+where
+	PM::Target: APeerManager<Descriptor = SocketDescriptor>,
+{
+	let connect_fut = async { TcpStream::connect(&addr).await.map(|s| s.into_std().unwrap()) };
+	if let Ok(Ok(stream)) =
+		time::timeout(Duration::from_secs(CONNECT_OUTBOUND_TIMEOUT), connect_fut).await
+	{
+		Some(setup_outbound_pq(peer_manager, their_node_id, their_mlkem_ek, stream))
+	} else {
+		None
+	}
+}
+
 /// Routes [`connect_outbound`] through Tor. Implements stream isolation for each connection
 /// using a stream isolation parameter sourced from [`EntropySource::get_secure_random_bytes`].
 ///

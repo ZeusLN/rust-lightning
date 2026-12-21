@@ -16,6 +16,9 @@ rust-version = "1.75"
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+[features]
+pq_p2p = ["lightning/pq_p2p"]
+
 [dependencies]
 bitcoin = "0.32.2"
 lightning = { version = "0.3.0-rc5", path = "../lightning" }

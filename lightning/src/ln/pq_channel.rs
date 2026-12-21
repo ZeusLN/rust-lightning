@@ -15,7 +15,7 @@ use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::Hash;
 use bitcoin::locktime::absolute::LockTime;
 use bitcoin::script::ScriptBuf;
-use bitcoin::secp256k1::XOnlyPublicKey;
+use bitcoin::secp256k1::{PublicKey, XOnlyPublicKey};
 use bitcoin::sighash::TapSighashType;
 use bitcoin::transaction::{OutPoint, Transaction, TxIn, TxOut, Version};
 use bitcoin::{Amount, Sequence, Txid, Witness};
@@ -30,15 +30,18 @@ use crate::ln::chan_utils_p2mr::{
 	PqFundingTree, PqSignature, ShrincsPublicKey, P521_PUBLIC_KEY_SIZE, PQ_MAX_WIRE_HTLCS,
 	SHRINCS_PUBLIC_KEY_SIZE,
 };
-use crate::ln::msgs::DecodeError;
+use crate::ln::msgs::{DecodeError, Init, LightningError};
+use crate::ln::peer_handler::CustomMessageHandler;
 use crate::ln::types::ChannelId;
-use crate::ln::wire::Type as WireType;
+use crate::ln::wire::{CustomMessageReader, Type as WireType};
 use crate::sign::pq::{verify_pq_signature, PqChannelPublicKeys, PqChannelSigner, PqRole};
+use crate::sync::Mutex;
 use crate::types::features::{
-	ChannelCryptoPolicy, ChannelCryptoType, ChannelTypeFeatures, InitFeatures, PqNegotiationError,
+	ChannelCryptoPolicy, ChannelCryptoType, ChannelTypeFeatures, InitFeatures, NodeFeatures,
+	PqNegotiationError,
 };
 use crate::types::payment::{PaymentHash, PaymentPreimage};
-use crate::util::ser::{Readable, Writeable, Writer};
+use crate::util::ser::{LengthLimitedRead, Readable, Writeable, Writer};
 
 use crate::prelude::*;
 
@@ -65,6 +68,14 @@ pub const PQ_MSG_SPLICE_INIT: u16 = 33017;
 pub const PQ_MSG_SPLICE_ACK: u16 = 33019;
 /// Custom message ID for `pq_splice_locked`.
 pub const PQ_MSG_SPLICE_LOCKED: u16 = 33021;
+/// Custom message ID for `pq_update_add_htlc` (carries optional ML-KEM PQ onion packet).
+pub const PQ_MSG_UPDATE_ADD_HTLC: u16 = 33023;
+/// Custom message ID for `pq_update_fulfill_htlc`.
+pub const PQ_MSG_UPDATE_FULFILL_HTLC: u16 = 33025;
+/// Custom message ID for `pq_update_fail_htlc`.
+pub const PQ_MSG_UPDATE_FAIL_HTLC: u16 = 33027;
+/// Custom message ID for `pq_shutdown` (exchanges closing scriptPubKey + emergency leaf flag).
+pub const PQ_MSG_SHUTDOWN: u16 = 33029;
 /// Recommended remaining stateful SHRINCS signature threshold below which nodes should
 /// proactively initiate a 0-sat key-rotation splice before stateful trees deplete.
 pub const DEFAULT_SHRINCS_ROTATION_THRESHOLD: u64 = 32;
@@ -225,7 +236,59 @@ pub struct PqSpliceLockedMsg {
 	pub splice_tx_signature: Vec<u8>,
 }
 
-/// Envelope over all experimental PQ channel wire messages (`33001..=33021`).
+/// Wire payload for `pq_update_add_htlc` (`33023`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqUpdateAddHtlcMsg {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// Monotonic HTLC identifier assigned by the offerer.
+	pub htlc_id: u64,
+	/// HTLC amount in millisatoshis.
+	pub amount_msat: u64,
+	/// SHA-256 payment hash.
+	pub payment_hash: PaymentHash,
+	/// CLTV expiry block height.
+	pub cltv_expiry: u32,
+	/// Optional serialized hybrid PQ onion packet (`PqOnionPacket::to_bytes()`).
+	pub pq_onion_bytes: Vec<u8>,
+}
+
+/// Wire payload for `pq_update_fulfill_htlc` (`33025`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqUpdateFulfillHtlcMsg {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// HTLC identifier being settled.
+	pub htlc_id: u64,
+	/// 32-byte SHA-256 payment preimage.
+	pub payment_preimage: PaymentPreimage,
+}
+
+/// Wire payload for `pq_update_fail_htlc` (`33027`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqUpdateFailHtlcMsg {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// HTLC identifier being failed.
+	pub htlc_id: u64,
+	/// Optional encrypted or diagnostic failure reason bytes.
+	pub reason: Vec<u8>,
+}
+
+/// Wire payload for `pq_shutdown` (`33029`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqShutdownMsg {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// Sender's cooperative close destination scriptPubKey.
+	pub scriptpubkey: ScriptBuf,
+	/// Proposed closing transaction fee in satoshis.
+	pub fee_satoshis: u64,
+	/// When true on a `HashstoneTree` channel, close via the SHRINCS quantum-emergency leaf.
+	pub use_emergency_shrincs: bool,
+}
+
+/// Envelope over all experimental PQ channel wire messages (`33001..=33029`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PqWireMessage {
 	/// `pq_open_channel` (`33001`).
@@ -250,6 +313,14 @@ pub enum PqWireMessage {
 	SpliceAck(PqSpliceAckMsg),
 	/// `pq_splice_locked` (`33021`).
 	SpliceLocked(PqSpliceLockedMsg),
+	/// `pq_update_add_htlc` (`33023`).
+	UpdateAddHtlc(PqUpdateAddHtlcMsg),
+	/// `pq_update_fulfill_htlc` (`33025`).
+	UpdateFulfillHtlc(PqUpdateFulfillHtlcMsg),
+	/// `pq_update_fail_htlc` (`33027`).
+	UpdateFailHtlc(PqUpdateFailHtlcMsg),
+	/// `pq_shutdown` (`33029`).
+	Shutdown(PqShutdownMsg),
 }
 
 fn write_bytes_u16<W: Writer>(w: &mut W, data: &[u8]) -> Result<(), crate::io::Error> {
@@ -351,6 +422,30 @@ impl Writeable for PqWireMessage {
 				m.new_funding_outpoint.vout.write(w)?;
 				write_bytes_u16(w, &m.splice_tx_signature)?;
 			},
+			PqWireMessage::UpdateAddHtlc(m) => {
+				m.channel_id.write(w)?;
+				m.htlc_id.write(w)?;
+				m.amount_msat.write(w)?;
+				w.write_all(&m.payment_hash.0)?;
+				m.cltv_expiry.write(w)?;
+				write_bytes_u16(w, &m.pq_onion_bytes)?;
+			},
+			PqWireMessage::UpdateFulfillHtlc(m) => {
+				m.channel_id.write(w)?;
+				m.htlc_id.write(w)?;
+				w.write_all(&m.payment_preimage.0)?;
+			},
+			PqWireMessage::UpdateFailHtlc(m) => {
+				m.channel_id.write(w)?;
+				m.htlc_id.write(w)?;
+				write_bytes_u16(w, &m.reason)?;
+			},
+			PqWireMessage::Shutdown(m) => {
+				m.channel_id.write(w)?;
+				write_bytes_u16(w, m.scriptpubkey.as_bytes())?;
+				m.fee_satoshis.write(w)?;
+				(m.use_emergency_shrincs as u8).write(w)?;
+			},
 		}
 		Ok(())
 	}
@@ -370,6 +465,10 @@ impl WireType for PqWireMessage {
 			PqWireMessage::SpliceInit(_) => PQ_MSG_SPLICE_INIT,
 			PqWireMessage::SpliceAck(_) => PQ_MSG_SPLICE_ACK,
 			PqWireMessage::SpliceLocked(_) => PQ_MSG_SPLICE_LOCKED,
+			PqWireMessage::UpdateAddHtlc(_) => PQ_MSG_UPDATE_ADD_HTLC,
+			PqWireMessage::UpdateFulfillHtlc(_) => PQ_MSG_UPDATE_FULFILL_HTLC,
+			PqWireMessage::UpdateFailHtlc(_) => PQ_MSG_UPDATE_FAIL_HTLC,
+			PqWireMessage::Shutdown(_) => PQ_MSG_SHUTDOWN,
 		}
 	}
 }
@@ -542,6 +641,57 @@ impl PqWireMessage {
 					new_funding_gen,
 					new_funding_outpoint: OutPoint { txid, vout },
 					splice_tx_signature,
+				})
+			},
+			PQ_MSG_UPDATE_ADD_HTLC => {
+				let channel_id = Readable::read(r)?;
+				let htlc_id = Readable::read(r)?;
+				let amount_msat = Readable::read(r)?;
+				let payment_hash = PaymentHash(read_hash(r)?);
+				let cltv_expiry = Readable::read(r)?;
+				let pq_onion_bytes = read_bytes_u16(r)?;
+				PqWireMessage::UpdateAddHtlc(PqUpdateAddHtlcMsg {
+					channel_id,
+					htlc_id,
+					amount_msat,
+					payment_hash,
+					cltv_expiry,
+					pq_onion_bytes,
+				})
+			},
+			PQ_MSG_UPDATE_FULFILL_HTLC => {
+				let channel_id = Readable::read(r)?;
+				let htlc_id = Readable::read(r)?;
+				let payment_preimage = PaymentPreimage(read_hash(r)?);
+				PqWireMessage::UpdateFulfillHtlc(PqUpdateFulfillHtlcMsg {
+					channel_id,
+					htlc_id,
+					payment_preimage,
+				})
+			},
+			PQ_MSG_UPDATE_FAIL_HTLC => {
+				let channel_id = Readable::read(r)?;
+				let htlc_id = Readable::read(r)?;
+				let reason = read_bytes_u16(r)?;
+				PqWireMessage::UpdateFailHtlc(PqUpdateFailHtlcMsg {
+					channel_id,
+					htlc_id,
+					reason,
+				})
+			},
+			PQ_MSG_SHUTDOWN => {
+				let channel_id = Readable::read(r)?;
+				let scriptpubkey = ScriptBuf::from_bytes(read_bytes_u16(r)?);
+				let fee_satoshis = Readable::read(r)?;
+				let emergency_byte: u8 = Readable::read(r)?;
+				if emergency_byte > 1 {
+					return Err(DecodeError::InvalidValue);
+				}
+				PqWireMessage::Shutdown(PqShutdownMsg {
+					channel_id,
+					scriptpubkey,
+					fee_satoshis,
+					use_emergency_shrincs: emergency_byte == 1,
 				})
 			},
 			_ => return Ok(None),
@@ -2023,6 +2173,16 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 	pub fn finalize_closing_tx(
 		&mut self, opener_spk: ScriptBuf, accepter_spk: ScriptBuf, remote_msg: &PqClosingSignedMsg,
 	) -> Result<Transaction, PqChannelError> {
+		self.finalize_closing_tx_with_local_sig(opener_spk, accepter_spk, remote_msg, None)
+	}
+
+	/// Variant of [`Self::finalize_closing_tx`] that reuses a previously computed `local_sig`
+	/// (when the caller already signed and sent `pq_closing_signed` for this exact tx), avoiding
+	/// spending a second stateful SHRINCS signature on the same closing transaction.
+	pub fn finalize_closing_tx_with_local_sig(
+		&mut self, opener_spk: ScriptBuf, accepter_spk: ScriptBuf, remote_msg: &PqClosingSignedMsg,
+		local_sig_override: Option<&PqSignature>,
+	) -> Result<Transaction, PqChannelError> {
 		if !self.snapshot.htlcs.is_empty() {
 			return Err(PqChannelError::InvalidState(
 				"cannot cooperatively close with active HTLCs",
@@ -2071,14 +2231,16 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		) {
 			return Err(PqChannelError::InvalidSignature("bad closing signature"));
 		}
-		let local_sig = if use_emergency {
-			self.signer
+		let local_sig = match local_sig_override {
+			Some(sig) => sig.clone(),
+			None if use_emergency => self
+				.signer
 				.sign_p2mr_emergency_input(PqRole::Funding, &sh_shrincs, false)
-				.map_err(|_| PqChannelError::SignerError)?
-		} else {
-			self.signer
+				.map_err(|_| PqChannelError::SignerError)?,
+			None => self
+				.signer
 				.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
-				.map_err(|_| PqChannelError::SignerError)?
+				.map_err(|_| PqChannelError::SignerError)?,
 		};
 		let (sig1, sig2) = if funding_tree.local_first {
 			(&local_sig, &remote_sig)
@@ -2459,6 +2621,1157 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			htlc_claim_txs,
 			p2a_anchor,
 		})
+	}
+}
+
+/// Factory producing a [`PqChannelSigner`] for each newly initiated or accepted PQ channel.
+///
+/// Local wallets (such as `ldk-node`) implement this with `InMemoryPqChannelSigner` backed by a
+/// durable `ShrincsCounterStore`; remote-signer nodes (such as `zeus-vls` / `zln`) implement this
+/// with `VlsPqChannelSigner` delegating `SetupPqChannel` (`30015`) and signing RPCs to VLS.
+pub trait PqChannelSignerFactory: Send + Sync {
+	/// Concrete per-channel PQ signer type.
+	type Signer: PqChannelSigner + Send + Sync;
+
+	/// Creates and initializes a PQ signer for `(counterparty_node_id, channel_id, mode)`.
+	fn create_signer(
+		&self, counterparty_node_id: PublicKey, channel_id: ChannelId, mode: PqChannelMode,
+	) -> Result<Self::Signer, PqChannelError>;
+}
+
+/// Configuration for [`PqChannelManager`].
+#[derive(Clone, Debug)]
+pub struct PqChannelManagerConfig {
+	/// Default channel crypto policy used for outbound opens when no override is provided.
+	pub default_policy: ChannelCryptoPolicy,
+	/// Local dust limit advertised in `pq_open_channel` / `pq_accept_channel`.
+	pub dust_limit_satoshis: u64,
+	/// CSV delay imposed on the counterparty's `to_local` output.
+	pub to_self_delay: u16,
+	/// Maximum concurrent HTLCs accepted per direction (clamped to the mode wire cap).
+	pub max_accepted_htlcs: u16,
+	/// When true, inbound `pq_open_channel` requests meeting `min_funding_satoshis` are accepted
+	/// automatically; when false, [`PqChannelEvent::OpenChannelRequest`] is emitted for manual
+	/// approval via [`PqChannelManager::accept_inbound_channel`].
+	pub auto_accept_inbound: bool,
+	/// Minimum channel funding capacity accepted for inbound opens.
+	pub min_funding_satoshis: u64,
+	/// Optional default cooperative-close destination script used when responding automatically to
+	/// a peer's `pq_shutdown`.
+	pub default_closing_script: Option<ScriptBuf>,
+}
+
+impl Default for PqChannelManagerConfig {
+	fn default() -> Self {
+		Self {
+			default_policy: ChannelCryptoPolicy::HashstonePreferred {
+				preferred: ChannelCryptoType::P2mrHashstoneTree,
+				allow_fallback_tiers: true,
+				allow_classical_fallback: false,
+			},
+			dust_limit_satoshis: 546,
+			to_self_delay: 144,
+			max_accepted_htlcs: PQ_MAX_WIRE_HTLCS,
+			auto_accept_inbound: true,
+			min_funding_satoshis: 1_000,
+			default_closing_script: None,
+		}
+	}
+}
+
+/// Summary snapshot of a managed PQ channel returned by [`PqChannelManager::list_channels`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqChannelDetails {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// Connected counterparty node public key.
+	pub counterparty_node_id: PublicKey,
+	/// Negotiated post-quantum channel crypto type.
+	pub channel_crypto_type: ChannelCryptoType,
+	/// Current lifecycle phase.
+	pub phase: PqChannelPhase,
+	/// True if this node opened the channel.
+	pub is_opener: bool,
+	/// Channel funding capacity in satoshis.
+	pub funding_satoshis: u64,
+	/// Funding transaction outpoint once generated.
+	pub funding_outpoint: Option<OutPoint>,
+	/// Local balance in millisatoshis.
+	pub local_balance_msat: u64,
+	/// Remote balance in millisatoshis.
+	pub remote_balance_msat: u64,
+	/// Number of currently in-flight HTLCs.
+	pub active_htlcs: usize,
+	/// Active funding key rotation generation (`0` initially, incremented per splice).
+	pub funding_gen: u32,
+	/// Remaining compact stateful SHRINCS signatures on the active funding key (`None` if
+	/// stateless-only mode or operating in stateless fallback).
+	pub shrincs_funding_remaining: Option<u64>,
+}
+
+/// Asynchronous events emitted by [`PqChannelManager`] for the host node / wallet / LSP to act on.
+#[derive(Clone, Debug)]
+pub enum PqChannelEvent {
+	/// An inbound `pq_open_channel` arrived when `auto_accept_inbound` is false.
+	OpenChannelRequest {
+		/// Peer proposing the PQ channel.
+		counterparty_node_id: PublicKey,
+		/// Proposed channel identifier.
+		channel_id: ChannelId,
+		/// Requested PQ channel type features.
+		channel_type: ChannelTypeFeatures,
+		/// Funding capacity in satoshis.
+		funding_satoshis: u64,
+		/// Initial push amount in millisatoshis.
+		push_msat: u64,
+	},
+	/// Opener received `pq_accept_channel`; the host wallet must fund `output_script` (BIP 360
+	/// witness v2 P2MR `OP_2 <32B>`) with `channel_value_satoshis` and call
+	/// [`PqChannelManager::funding_transaction_generated`].
+	FundingGenerationReady {
+		/// Counterparty node public key.
+		counterparty_node_id: PublicKey,
+		/// Channel identifier.
+		channel_id: ChannelId,
+		/// Required funding output value in satoshis.
+		channel_value_satoshis: u64,
+		/// 34-byte BIP 360 witness v2 P2MR `OP_2 <32B>` funding scriptPubKey.
+		output_script: ScriptBuf,
+		/// Negotiated PQ channel type.
+		channel_type: ChannelTypeFeatures,
+	},
+	/// Both peers exchanged `pq_channel_ready` and the channel is active (`Normal`).
+	ChannelReady {
+		/// Counterparty node public key.
+		counterparty_node_id: PublicKey,
+		/// Channel identifier.
+		channel_id: ChannelId,
+		/// Confirmed funding outpoint.
+		funding_outpoint: OutPoint,
+		/// Negotiated PQ channel type.
+		channel_type: ChannelTypeFeatures,
+	},
+	/// An inbound HTLC arrived over `pq_update_add_htlc`, optionally carrying an ML-KEM-768
+	/// `PqOnionPacket` payload.
+	HtlcReceived {
+		/// Counterparty node public key.
+		counterparty_node_id: PublicKey,
+		/// Channel identifier.
+		channel_id: ChannelId,
+		/// Assigned HTLC identifier.
+		htlc_id: u64,
+		/// Amount in millisatoshis.
+		amount_msat: u64,
+		/// SHA-256 payment hash.
+		payment_hash: PaymentHash,
+		/// CLTV expiry block height.
+		cltv_expiry: u32,
+		/// Optional serialized `PqOnionPacket`.
+		pq_onion_bytes: Vec<u8>,
+	},
+	/// Counterparty settled one of our outbound HTLCs with `payment_preimage`.
+	HtlcFulfilled {
+		/// Counterparty node public key.
+		counterparty_node_id: PublicKey,
+		/// Channel identifier.
+		channel_id: ChannelId,
+		/// Settled HTLC identifier.
+		htlc_id: u64,
+		/// Revealed SHA-256 payment preimage.
+		payment_preimage: PaymentPreimage,
+	},
+	/// Counterparty failed one of our outbound HTLCs.
+	HtlcFailed {
+		/// Counterparty node public key.
+		counterparty_node_id: PublicKey,
+		/// Channel identifier.
+		channel_id: ChannelId,
+		/// Failed HTLC identifier.
+		htlc_id: u64,
+		/// Failure reason bytes.
+		reason: Vec<u8>,
+	},
+	/// Cooperative close succeeded; the fully witnessed P2MR closing transaction is ready to
+	/// broadcast on Bitcoin.
+	ClosingTxReadyToBroadcast {
+		/// Counterparty node public key.
+		counterparty_node_id: PublicKey,
+		/// Channel identifier.
+		channel_id: ChannelId,
+		/// Fully witnessed cooperative closing transaction.
+		closing_tx: Transaction,
+		/// True when spent via the SHRINCS quantum-emergency leaf on `HashstoneTree`.
+		emergency_shrincs_leaf: bool,
+	},
+	/// Splice negotiation completed `pq_splice_ack` and is ready to sign and lock.
+	SpliceReadyToSign {
+		/// Counterparty node public key.
+		counterparty_node_id: PublicKey,
+		/// Channel identifier.
+		channel_id: ChannelId,
+		/// Target funding generation (`funding_gen + 1`).
+		new_funding_gen: u32,
+		/// New 34-byte BIP 360 witness v2 P2MR `OP_2 <32B>` funding scriptPubKey.
+		new_funding_script: ScriptBuf,
+	},
+	/// Splice transaction was co-signed and locked to `new_funding_outpoint`.
+	SpliceTxReadyToBroadcast {
+		/// Counterparty node public key.
+		counterparty_node_id: PublicKey,
+		/// Channel identifier.
+		channel_id: ChannelId,
+		/// New active funding generation.
+		new_funding_gen: u32,
+		/// New funding outpoint (`vout = 0` on `splice_tx`).
+		new_funding_outpoint: OutPoint,
+		/// Co-signed splice transaction (input 0 witnessed with old P2MR funding tree).
+		splice_tx: Transaction,
+	},
+}
+
+struct ManagedPqChannel<S: PqChannelSigner> {
+	counterparty_node_id: PublicKey,
+	state: PqChannelState<S>,
+	local_ready_sent: bool,
+	remote_ready_received: bool,
+	awaiting_counter_commit: bool,
+	local_closing_spk: Option<ScriptBuf>,
+	remote_closing_spk: Option<ScriptBuf>,
+	closing_fee_sat: Option<u64>,
+	closing_emergency: bool,
+	local_closing_sig: Option<PqSignature>,
+	pending_remote_closing_sig: Option<PqClosingSignedMsg>,
+	pending_remote_splice_locked: Option<PqSpliceLockedMsg>,
+}
+
+struct PqChannelManagerInner<S: PqChannelSigner> {
+	config: PqChannelManagerConfig,
+	connected_peers: HashMap<PublicKey, InitFeatures>,
+	channels: HashMap<ChannelId, ManagedPqChannel<S>>,
+	pending_inbound_opens: HashMap<ChannelId, (PublicKey, PqOpenChannelMsg)>,
+	pending_messages: Vec<(PublicKey, PqWireMessage)>,
+	pending_events: Vec<PqChannelEvent>,
+}
+
+/// Live BOLT 1 custom-message protocol driver (`33001..=33029`) orchestrating Hashcover /
+/// Hashstone P2MR + TRUC v3 channels directly over [`crate::ln::peer_handler::PeerManager`].
+///
+/// Composes cleanly alongside `LiquidityManager` via
+/// [`crate::ln::peer_handler::CompositeCustomMessageHandler`] and
+/// [`crate::ln::peer_handler::OptionalCustomMessageHandler`].
+pub struct PqChannelManager<F: PqChannelSignerFactory> {
+	signer_factory: F,
+	inner: Mutex<PqChannelManagerInner<F::Signer>>,
+}
+
+impl<F: PqChannelSignerFactory> PqChannelManager<F> {
+	/// Constructs a new [`PqChannelManager`] with the given configuration and signer factory.
+	pub fn new(config: PqChannelManagerConfig, signer_factory: F) -> Self {
+		Self {
+			signer_factory,
+			inner: Mutex::new(PqChannelManagerInner {
+				config,
+				connected_peers: new_hash_map(),
+				channels: new_hash_map(),
+				pending_inbound_opens: new_hash_map(),
+				pending_messages: Vec::new(),
+				pending_events: Vec::new(),
+			}),
+		}
+	}
+
+	/// Returns the PQ channel [`InitFeatures`] advertised by this manager.
+	pub fn advertised_init_features(&self) -> InitFeatures {
+		let mut f = InitFeatures::empty();
+		let policy = self.inner.lock().unwrap().config.default_policy;
+		if !matches!(policy, ChannelCryptoPolicy::ClassicalOnly) {
+			f.set_p2mr_hashcover_hybrid_optional();
+			f.set_p2mr_hashcover_shrincs_optional();
+			f.set_p2mr_hashstone_triple_optional();
+			f.set_p2mr_hashstone_p521_shrincs_optional();
+			f.set_p2mr_hashstone_ecc_p521_optional();
+			f.set_p2mr_hashstone_p521_optional();
+			f.set_p2mr_hashstone_tree_optional();
+			f.set_anchor_zero_fee_commitments_optional();
+		}
+		f
+	}
+
+	/// Updates the default cooperative-close destination script used when responding to a peer's
+	/// `pq_shutdown` request.
+	pub fn set_default_closing_script(&self, script: Option<ScriptBuf>) {
+		self.inner.lock().unwrap().config.default_closing_script = script;
+	}
+
+	/// Returns the `InitFeatures` received from a currently connected peer, if known.
+	pub fn peer_init_features(&self, peer_node_id: &PublicKey) -> Option<InitFeatures> {
+		self.inner.lock().unwrap().connected_peers.get(peer_node_id).cloned()
+	}
+
+	/// Drains all pending [`PqChannelEvent`]s emitted by protocol transitions.
+	pub fn get_and_clear_pending_events(&self) -> Vec<PqChannelEvent> {
+		let mut inner = self.inner.lock().unwrap();
+		core::mem::take(&mut inner.pending_events)
+	}
+
+	/// Returns summary details for all tracked PQ channels.
+	pub fn list_channels(&self) -> Vec<PqChannelDetails> {
+		let inner = self.inner.lock().unwrap();
+		inner
+			.channels
+			.values()
+			.map(|entry| {
+				let s = &entry.state;
+				let (local_balance_msat, remote_balance_msat) = if s.is_opener {
+					(s.snapshot.opener_msat, s.snapshot.accepter_msat)
+				} else {
+					(s.snapshot.accepter_msat, s.snapshot.opener_msat)
+				};
+				PqChannelDetails {
+					channel_id: s.channel_id,
+					counterparty_node_id: entry.counterparty_node_id,
+					channel_crypto_type: s.channel_crypto_type(),
+					phase: s.phase,
+					is_opener: s.is_opener,
+					funding_satoshis: s.funding_satoshis,
+					funding_outpoint: s.funding_outpoint,
+					local_balance_msat,
+					remote_balance_msat,
+					active_htlcs: s.snapshot.htlcs.len(),
+					funding_gen: s.funding_gen(),
+					shrincs_funding_remaining: s.shrincs_funding_remaining(),
+				}
+			})
+			.collect()
+	}
+
+	/// Initiates an outbound PQ channel to a connected peer and queues `pq_open_channel` (`33001`).
+	pub fn initiate_channel(
+		&self, counterparty_node_id: PublicKey, channel_id: ChannelId, funding_satoshis: u64,
+		push_msat: u64, policy_override: Option<ChannelCryptoPolicy>,
+	) -> Result<ChannelTypeFeatures, PqChannelError> {
+		let our_init = self.advertised_init_features();
+		let (their_init, policy, dust, delay, max_htlcs) = {
+			let inner = self.inner.lock().unwrap();
+			if inner.channels.contains_key(&channel_id) {
+				return Err(PqChannelError::InvalidState("duplicate channel_id"));
+			}
+			let their_init = inner
+				.connected_peers
+				.get(&counterparty_node_id)
+				.cloned()
+				.ok_or(PqChannelError::InvalidState("peer not connected"))?;
+			let policy = policy_override.unwrap_or(inner.config.default_policy);
+			(
+				their_init,
+				policy,
+				inner.config.dust_limit_satoshis,
+				inner.config.to_self_delay,
+				inner.config.max_accepted_htlcs,
+			)
+		};
+
+		let negotiated = ChannelTypeFeatures::negotiate_for_policy(
+			policy,
+			&our_init,
+			&their_init,
+			ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies(),
+		)
+		.map_err(PqChannelError::NegotiationFailed)?;
+		let mode = PqChannelMode::from_crypto_type(negotiated.channel_crypto_type())
+			.ok_or(PqChannelError::InvalidChannelType)?;
+
+		let signer = self.signer_factory.create_signer(counterparty_node_id, channel_id, mode)?;
+		let (state, open_msg) = PqChannelState::new_outbound(
+			channel_id,
+			policy,
+			&our_init,
+			&their_init,
+			funding_satoshis,
+			push_msat,
+			dust,
+			delay,
+			max_htlcs.min(mode.max_accepted_htlcs()),
+			signer,
+		)?;
+
+		let mut inner = self.inner.lock().unwrap();
+		if inner.channels.contains_key(&channel_id) {
+			return Err(PqChannelError::InvalidState("duplicate channel_id"));
+		}
+		inner.channels.insert(
+			channel_id,
+			ManagedPqChannel {
+				counterparty_node_id,
+				state,
+				local_ready_sent: false,
+				remote_ready_received: false,
+				awaiting_counter_commit: false,
+				local_closing_spk: None,
+				remote_closing_spk: None,
+				closing_fee_sat: None,
+				closing_emergency: false,
+				local_closing_sig: None,
+				pending_remote_closing_sig: None,
+				pending_remote_splice_locked: None,
+			},
+		);
+		inner.pending_messages.push((counterparty_node_id, PqWireMessage::OpenChannel(open_msg)));
+		Ok(negotiated)
+	}
+
+	/// Manually accepts a pending inbound PQ channel request emitted when `auto_accept_inbound` is
+	/// false, queueing `pq_accept_channel` (`33003`).
+	pub fn accept_inbound_channel(&self, channel_id: ChannelId) -> Result<(), PqChannelError> {
+		let (counterparty_node_id, open_msg, dust, delay, max_htlcs) = {
+			let mut inner = self.inner.lock().unwrap();
+			let (peer, msg) = inner
+				.pending_inbound_opens
+				.remove(&channel_id)
+				.ok_or(PqChannelError::InvalidState("no pending inbound open for channel_id"))?;
+			(
+				peer,
+				msg,
+				inner.config.dust_limit_satoshis,
+				inner.config.to_self_delay,
+				inner.config.max_accepted_htlcs,
+			)
+		};
+		let mode = PqChannelMode::from_crypto_type(open_msg.channel_type.channel_crypto_type())
+			.ok_or(PqChannelError::InvalidChannelType)?;
+		let signer = self.signer_factory.create_signer(counterparty_node_id, channel_id, mode)?;
+		let (state, accept_msg) = PqChannelState::accept_inbound(
+			&open_msg,
+			dust,
+			delay,
+			max_htlcs.min(mode.max_accepted_htlcs()),
+			signer,
+		)?;
+		let mut inner = self.inner.lock().unwrap();
+		inner.channels.insert(
+			channel_id,
+			ManagedPqChannel {
+				counterparty_node_id,
+				state,
+				local_ready_sent: false,
+				remote_ready_received: false,
+				awaiting_counter_commit: false,
+				local_closing_spk: None,
+				remote_closing_spk: None,
+				closing_fee_sat: None,
+				closing_emergency: false,
+				local_closing_sig: None,
+				pending_remote_closing_sig: None,
+				pending_remote_splice_locked: None,
+			},
+		);
+		inner.pending_messages.push((counterparty_node_id, PqWireMessage::AcceptChannel(accept_msg)));
+		Ok(())
+	}
+
+	/// Supplies the constructed BIP 360 P2MR funding outpoint for an outbound channel after
+	/// handling [`PqChannelEvent::FundingGenerationReady`], queueing `pq_funding_created` (`33005`).
+	pub fn funding_transaction_generated(
+		&self, channel_id: ChannelId, funding_outpoint: OutPoint,
+	) -> Result<(), PqChannelError> {
+		let mut inner = self.inner.lock().unwrap();
+		let entry = inner
+			.channels
+			.get_mut(&channel_id)
+			.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
+		let fc = entry.state.create_funding(funding_outpoint)?;
+		let peer = entry.counterparty_node_id;
+		inner.pending_messages.push((peer, PqWireMessage::FundingCreated(fc)));
+		Ok(())
+	}
+
+	/// Marks the funding transaction as confirmed (or 0-conf trusted) and queues `pq_channel_ready`
+	/// (`33009`). Once both sides have sent `pq_channel_ready`, transitions to `Normal` and emits
+	/// [`PqChannelEvent::ChannelReady`].
+	pub fn mark_funding_confirmed(&self, channel_id: ChannelId) -> Result<(), PqChannelError> {
+		let mut inner = self.inner.lock().unwrap();
+		let (peer, ready_msg, emit_ready) = {
+			let entry = inner
+				.channels
+				.get_mut(&channel_id)
+				.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
+			if entry.local_ready_sent {
+				return Ok(());
+			}
+			let ready_msg = if entry.state.phase == PqChannelPhase::Normal {
+				PqChannelReadyMsg {
+					channel_id,
+					next_revocation_hash: entry.state.signer.revocation_hash(1),
+				}
+			} else {
+				entry.state.build_channel_ready()?
+			};
+			entry.local_ready_sent = true;
+			let emit = if entry.remote_ready_received && entry.state.phase == PqChannelPhase::Normal
+			{
+				entry.state.funding_outpoint.map(|op| PqChannelEvent::ChannelReady {
+					counterparty_node_id: entry.counterparty_node_id,
+					channel_id,
+					funding_outpoint: op,
+					channel_type: entry.state.channel_type.clone(),
+				})
+			} else {
+				None
+			};
+			(entry.counterparty_node_id, ready_msg, emit)
+		};
+		inner.pending_messages.push((peer, PqWireMessage::ChannelReady(ready_msg)));
+		if let Some(ev) = emit_ready {
+			inner.pending_events.push(ev);
+		}
+		Ok(())
+	}
+
+	/// Offers an outbound HTLC (optionally carrying a serialized `PqOnionPacket`) and immediately
+	/// signs and queues `pq_update_add_htlc` (`33023`) + `pq_commitment_signed` (`33011`).
+	pub fn send_htlc(
+		&self, channel_id: ChannelId, amount_msat: u64, payment_hash: PaymentHash,
+		cltv_expiry: u32, pq_onion_bytes: Vec<u8>,
+	) -> Result<u64, PqChannelError> {
+		let mut inner = self.inner.lock().unwrap();
+		let (peer, htlc_id, add_msg, cs_msg) = {
+			let entry = inner
+				.channels
+				.get_mut(&channel_id)
+				.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
+			let offered_by_opener = entry.state.is_opener;
+			let htlc_id =
+				entry.state.add_htlc(offered_by_opener, amount_msat, payment_hash, cltv_expiry)?;
+			let cs_msg = entry.state.sign_next_remote_commitment()?;
+			entry.awaiting_counter_commit = true;
+			let add_msg = PqUpdateAddHtlcMsg {
+				channel_id,
+				htlc_id,
+				amount_msat,
+				payment_hash,
+				cltv_expiry,
+				pq_onion_bytes,
+			};
+			(entry.counterparty_node_id, htlc_id, add_msg, cs_msg)
+		};
+		inner.pending_messages.push((peer, PqWireMessage::UpdateAddHtlc(add_msg)));
+		inner.pending_messages.push((peer, PqWireMessage::CommitmentSigned(cs_msg)));
+		Ok(htlc_id)
+	}
+
+	/// Settles an inbound HTLC with its SHA-256 `payment_preimage` and queues
+	/// `pq_update_fulfill_htlc` (`33025`) + `pq_commitment_signed` (`33011`).
+	pub fn fulfill_htlc(
+		&self, channel_id: ChannelId, htlc_id: u64, payment_preimage: PaymentPreimage,
+	) -> Result<(), PqChannelError> {
+		let mut inner = self.inner.lock().unwrap();
+		let (peer, fulfill_msg, cs_msg) = {
+			let entry = inner
+				.channels
+				.get_mut(&channel_id)
+				.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
+			entry.state.fulfill_htlc(htlc_id, &payment_preimage)?;
+			let cs_msg = entry.state.sign_next_remote_commitment()?;
+			entry.awaiting_counter_commit = true;
+			let fulfill_msg =
+				PqUpdateFulfillHtlcMsg { channel_id, htlc_id, payment_preimage };
+			(entry.counterparty_node_id, fulfill_msg, cs_msg)
+		};
+		inner.pending_messages.push((peer, PqWireMessage::UpdateFulfillHtlc(fulfill_msg)));
+		inner.pending_messages.push((peer, PqWireMessage::CommitmentSigned(cs_msg)));
+		Ok(())
+	}
+
+	/// Fails an inbound HTLC and queues `pq_update_fail_htlc` (`33027`) +
+	/// `pq_commitment_signed` (`33011`).
+	pub fn fail_htlc(
+		&self, channel_id: ChannelId, htlc_id: u64, reason: Vec<u8>,
+	) -> Result<(), PqChannelError> {
+		let mut inner = self.inner.lock().unwrap();
+		let (peer, fail_msg, cs_msg) = {
+			let entry = inner
+				.channels
+				.get_mut(&channel_id)
+				.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
+			entry.state.fail_htlc(htlc_id)?;
+			let cs_msg = entry.state.sign_next_remote_commitment()?;
+			entry.awaiting_counter_commit = true;
+			let fail_msg = PqUpdateFailHtlcMsg { channel_id, htlc_id, reason };
+			(entry.counterparty_node_id, fail_msg, cs_msg)
+		};
+		inner.pending_messages.push((peer, PqWireMessage::UpdateFailHtlc(fail_msg)));
+		inner.pending_messages.push((peer, PqWireMessage::CommitmentSigned(cs_msg)));
+		Ok(())
+	}
+
+	/// Initiates cooperative closure of `channel_id` to `local_scriptpubkey`, optionally selecting
+	/// the SHRINCS quantum-emergency leaf (`use_emergency_shrincs = true`) on `HashstoneTree`
+	/// channels, and queues `pq_shutdown` (`33029`).
+	pub fn close_channel(
+		&self, channel_id: ChannelId, local_scriptpubkey: ScriptBuf, fee_satoshis: u64,
+		use_emergency_shrincs: bool,
+	) -> Result<(), PqChannelError> {
+		let mut inner = self.inner.lock().unwrap();
+		let (peer, shutdown_msg, maybe_closing_sig, maybe_event) = {
+			let entry = inner
+				.channels
+				.get_mut(&channel_id)
+				.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
+			if !entry.state.snapshot.htlcs.is_empty() {
+				return Err(PqChannelError::InvalidState(
+					"cannot cooperatively close with active HTLCs",
+				));
+			}
+			if use_emergency_shrincs && entry.state.mode != PqChannelMode::HashstoneTree {
+				return Err(PqChannelError::InvalidChannelType);
+			}
+			entry.local_closing_spk = Some(local_scriptpubkey.clone());
+			entry.closing_fee_sat = Some(fee_satoshis);
+			entry.closing_emergency = use_emergency_shrincs;
+
+			let shutdown_msg = PqShutdownMsg {
+				channel_id,
+				scriptpubkey: local_scriptpubkey,
+				fee_satoshis,
+				use_emergency_shrincs,
+			};
+			let (sig_msg, ev) = Self::maybe_advance_cooperative_close(entry)?;
+			(entry.counterparty_node_id, shutdown_msg, sig_msg, ev)
+		};
+		inner.pending_messages.push((peer, PqWireMessage::Shutdown(shutdown_msg)));
+		if let Some(sig) = maybe_closing_sig {
+			inner.pending_messages.push((peer, PqWireMessage::ClosingSigned(sig)));
+		}
+		if let Some(ev) = maybe_event {
+			inner.pending_events.push(ev);
+		}
+		Ok(())
+	}
+
+	/// Initiates a Milestone M5 PQ splice (0-sat key rotation, splice-in, or splice-out) and
+	/// queues `pq_splice_init` (`33017`).
+	pub fn initiate_splice(
+		&self, channel_id: ChannelId, relative_satoshis: i64, funding_feerate_per_kw: u32,
+	) -> Result<(), PqChannelError> {
+		let mut inner = self.inner.lock().unwrap();
+		let (peer, init_msg) = {
+			let entry = inner
+				.channels
+				.get_mut(&channel_id)
+				.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
+			let init_msg = entry.state.initiate_pq_splice(relative_satoshis, funding_feerate_per_kw)?;
+			(entry.counterparty_node_id, init_msg)
+		};
+		inner.pending_messages.push((peer, PqWireMessage::SpliceInit(init_msg)));
+		Ok(())
+	}
+
+	/// Signs and queues `pq_splice_locked` (`33021`) for a pending splice (and finalizes
+	/// immediately if the counterparty's `pq_splice_locked` already arrived).
+	pub fn sign_and_lock_splice(
+		&self, channel_id: ChannelId, extra_inputs: &[TxIn], extra_outputs: &[TxOut],
+		spent_extra_outputs: &[TxOut],
+	) -> Result<Option<Transaction>, PqChannelError> {
+		let mut inner = self.inner.lock().unwrap();
+		let (peer, locked_msg, maybe_tx, maybe_ev) = {
+			let entry = inner
+				.channels
+				.get_mut(&channel_id)
+				.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
+			let (_unsigned, locked_msg) = entry
+				.state
+				.sign_pq_splice_tx(extra_inputs, extra_outputs, spent_extra_outputs)?;
+			let mut finalized_tx = None;
+			let mut ev = None;
+			if let Some(remote_locked) = entry.pending_remote_splice_locked.take() {
+				let tx = entry.state.finalize_and_lock_pq_splice(
+					&remote_locked,
+					extra_inputs,
+					extra_outputs,
+					spent_extra_outputs,
+				)?;
+				let new_op = entry.state.funding_outpoint.unwrap();
+				ev = Some(PqChannelEvent::SpliceTxReadyToBroadcast {
+					counterparty_node_id: entry.counterparty_node_id,
+					channel_id,
+					new_funding_gen: entry.state.funding_gen(),
+					new_funding_outpoint: new_op,
+					splice_tx: tx.clone(),
+				});
+				finalized_tx = Some(tx);
+			}
+			(entry.counterparty_node_id, locked_msg, finalized_tx, ev)
+		};
+		inner.pending_messages.push((peer, PqWireMessage::SpliceLocked(locked_msg)));
+		if let Some(ev) = maybe_ev {
+			inner.pending_events.push(ev);
+		}
+		Ok(maybe_tx)
+	}
+
+	fn maybe_advance_cooperative_close(
+		entry: &mut ManagedPqChannel<F::Signer>,
+	) -> Result<(Option<PqClosingSignedMsg>, Option<PqChannelEvent>), PqChannelError> {
+		let (Some(local_spk), Some(remote_spk), Some(fee)) = (
+			entry.local_closing_spk.clone(),
+			entry.remote_closing_spk.clone(),
+			entry.closing_fee_sat,
+		) else {
+			return Ok((None, None));
+		};
+		let (opener_spk, accepter_spk) = if entry.state.is_opener {
+			(local_spk, remote_spk)
+		} else {
+			(remote_spk, local_spk)
+		};
+
+		let mut outgoing_sig = None;
+		if entry.local_closing_sig.is_none() {
+			let sig = if entry.closing_emergency {
+				entry.state.sign_emergency_closing_tx(
+					fee,
+					opener_spk.clone(),
+					accepter_spk.clone(),
+					false,
+				)?
+			} else {
+				entry.state.sign_closing_tx(fee, opener_spk.clone(), accepter_spk.clone())?
+			};
+			let parsed = PqSignature::from_wire_bytes(entry.state.mode, &sig.signature, false)
+				.map_err(PqChannelError::InvalidSignature)?;
+			entry.local_closing_sig = Some(parsed);
+			outgoing_sig = Some(sig);
+		}
+
+		let mut ready_event = None;
+		if let Some(remote_sig) = entry.pending_remote_closing_sig.take() {
+			let local_sig = entry.local_closing_sig.as_ref();
+			let tx = entry.state.finalize_closing_tx_with_local_sig(
+				opener_spk,
+				accepter_spk,
+				&remote_sig,
+				local_sig,
+			)?;
+			ready_event = Some(PqChannelEvent::ClosingTxReadyToBroadcast {
+				counterparty_node_id: entry.counterparty_node_id,
+				channel_id: entry.state.channel_id,
+				closing_tx: tx,
+				emergency_shrincs_leaf: entry.closing_emergency,
+			});
+		}
+
+		Ok((outgoing_sig, ready_event))
+	}
+}
+
+impl<F: PqChannelSignerFactory> CustomMessageReader for PqChannelManager<F> {
+	type CustomMessage = PqWireMessage;
+
+	fn read<R: LengthLimitedRead>(
+		&self, message_type: u16, buffer: &mut R,
+	) -> Result<Option<Self::CustomMessage>, DecodeError> {
+		PqWireMessage::read_for_type(message_type, buffer)
+	}
+}
+
+impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
+	fn handle_custom_message(
+		&self, msg: Self::CustomMessage, sender_node_id: PublicKey,
+	) -> Result<(), LightningError> {
+		let map_err = |e: PqChannelError| LightningError {
+			err: format!("PQ channel protocol error from {}: {:?}", sender_node_id, e),
+			action: crate::ln::msgs::ErrorAction::IgnoreError,
+		};
+
+		match msg {
+			PqWireMessage::OpenChannel(open) => {
+				let (auto_accept, min_funding, dust, delay, max_htlcs) = {
+					let inner = self.inner.lock().unwrap();
+					if inner.channels.contains_key(&open.channel_id)
+						|| inner.pending_inbound_opens.contains_key(&open.channel_id)
+					{
+						return Err(map_err(PqChannelError::InvalidState("duplicate channel_id")));
+					}
+					(
+						inner.config.auto_accept_inbound,
+						inner.config.min_funding_satoshis,
+						inner.config.dust_limit_satoshis,
+						inner.config.to_self_delay,
+						inner.config.max_accepted_htlcs,
+					)
+				};
+				if open.funding_satoshis < min_funding {
+					return Err(map_err(PqChannelError::InsufficientBalance));
+				}
+				if !auto_accept {
+					let mut inner = self.inner.lock().unwrap();
+					inner.pending_events.push(PqChannelEvent::OpenChannelRequest {
+						counterparty_node_id: sender_node_id,
+						channel_id: open.channel_id,
+						channel_type: open.channel_type.clone(),
+						funding_satoshis: open.funding_satoshis,
+						push_msat: open.push_msat,
+					});
+					inner.pending_inbound_opens.insert(open.channel_id, (sender_node_id, open));
+					return Ok(());
+				}
+				let mode = PqChannelMode::from_crypto_type(open.channel_type.channel_crypto_type())
+					.ok_or_else(|| map_err(PqChannelError::InvalidChannelType))?;
+				let signer = self
+					.signer_factory
+					.create_signer(sender_node_id, open.channel_id, mode)
+					.map_err(map_err)?;
+				let (state, accept_msg) = PqChannelState::accept_inbound(
+					&open,
+					dust,
+					delay,
+					max_htlcs.min(mode.max_accepted_htlcs()),
+					signer,
+				)
+				.map_err(map_err)?;
+				let mut inner = self.inner.lock().unwrap();
+				inner.channels.insert(
+					open.channel_id,
+					ManagedPqChannel {
+						counterparty_node_id: sender_node_id,
+						state,
+						local_ready_sent: false,
+						remote_ready_received: false,
+						awaiting_counter_commit: false,
+						local_closing_spk: None,
+						remote_closing_spk: None,
+						closing_fee_sat: None,
+						closing_emergency: false,
+						local_closing_sig: None,
+						pending_remote_closing_sig: None,
+						pending_remote_splice_locked: None,
+					},
+				);
+				inner
+					.pending_messages
+					.push((sender_node_id, PqWireMessage::AcceptChannel(accept_msg)));
+			},
+			PqWireMessage::AcceptChannel(accept) => {
+				let mut inner = self.inner.lock().unwrap();
+				let ev = {
+					let entry = inner
+						.channels
+						.get_mut(&accept.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					let tree = entry.state.receive_accept(&accept).map_err(map_err)?;
+					PqChannelEvent::FundingGenerationReady {
+						counterparty_node_id: sender_node_id,
+						channel_id: accept.channel_id,
+						channel_value_satoshis: entry.state.funding_satoshis,
+						output_script: tree.tree.script_pubkey,
+						channel_type: entry.state.channel_type.clone(),
+					}
+				};
+				inner.pending_events.push(ev);
+			},
+			PqWireMessage::FundingCreated(fc) => {
+				let mut inner = self.inner.lock().unwrap();
+				let fs = {
+					let entry = inner
+						.channels
+						.get_mut(&fc.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry.state.receive_funding_created(&fc).map_err(map_err)?
+				};
+				inner.pending_messages.push((sender_node_id, PqWireMessage::FundingSigned(fs)));
+			},
+			PqWireMessage::FundingSigned(fs) => {
+				let mut inner = self.inner.lock().unwrap();
+				let entry = inner
+					.channels
+					.get_mut(&fs.channel_id)
+					.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+				if entry.counterparty_node_id != sender_node_id {
+					return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+				}
+				entry.state.receive_funding_signed(&fs).map_err(map_err)?;
+			},
+			PqWireMessage::ChannelReady(ready) => {
+				let mut inner = self.inner.lock().unwrap();
+				let emit = {
+					let entry = inner
+						.channels
+						.get_mut(&ready.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry.state.receive_channel_ready(&ready).map_err(map_err)?;
+					entry.remote_ready_received = true;
+					if entry.local_ready_sent {
+						entry.state.funding_outpoint.map(|op| PqChannelEvent::ChannelReady {
+							counterparty_node_id: sender_node_id,
+							channel_id: ready.channel_id,
+							funding_outpoint: op,
+							channel_type: entry.state.channel_type.clone(),
+						})
+					} else {
+						None
+					}
+				};
+				if let Some(ev) = emit {
+					inner.pending_events.push(ev);
+				}
+			},
+			PqWireMessage::UpdateAddHtlc(add) => {
+				let mut inner = self.inner.lock().unwrap();
+				let ev = {
+					let entry = inner
+						.channels
+						.get_mut(&add.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					let offered_by_opener = !entry.state.is_opener;
+					let assigned_id = entry
+						.state
+						.add_htlc(
+							offered_by_opener,
+							add.amount_msat,
+							add.payment_hash,
+							add.cltv_expiry,
+						)
+						.map_err(map_err)?;
+					if assigned_id != add.htlc_id {
+						return Err(map_err(PqChannelError::InvalidHtlc("htlc_id mismatch")));
+					}
+					PqChannelEvent::HtlcReceived {
+						counterparty_node_id: sender_node_id,
+						channel_id: add.channel_id,
+						htlc_id: assigned_id,
+						amount_msat: add.amount_msat,
+						payment_hash: add.payment_hash,
+						cltv_expiry: add.cltv_expiry,
+						pq_onion_bytes: add.pq_onion_bytes,
+					}
+				};
+				inner.pending_events.push(ev);
+			},
+			PqWireMessage::UpdateFulfillHtlc(fulfill) => {
+				let mut inner = self.inner.lock().unwrap();
+				let ev = {
+					let entry = inner
+						.channels
+						.get_mut(&fulfill.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry
+						.state
+						.fulfill_htlc(fulfill.htlc_id, &fulfill.payment_preimage)
+						.map_err(map_err)?;
+					PqChannelEvent::HtlcFulfilled {
+						counterparty_node_id: sender_node_id,
+						channel_id: fulfill.channel_id,
+						htlc_id: fulfill.htlc_id,
+						payment_preimage: fulfill.payment_preimage,
+					}
+				};
+				inner.pending_events.push(ev);
+			},
+			PqWireMessage::UpdateFailHtlc(fail) => {
+				let mut inner = self.inner.lock().unwrap();
+				let ev = {
+					let entry = inner
+						.channels
+						.get_mut(&fail.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry.state.fail_htlc(fail.htlc_id).map_err(map_err)?;
+					PqChannelEvent::HtlcFailed {
+						counterparty_node_id: sender_node_id,
+						channel_id: fail.channel_id,
+						htlc_id: fail.htlc_id,
+						reason: fail.reason,
+					}
+				};
+				inner.pending_events.push(ev);
+			},
+			PqWireMessage::CommitmentSigned(cs) => {
+				let mut inner = self.inner.lock().unwrap();
+				let (raa, counter_cs) = {
+					let entry = inner
+						.channels
+						.get_mut(&cs.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					let raa = entry.state.receive_commitment_signed(&cs).map_err(map_err)?;
+					let counter_cs = if entry.awaiting_counter_commit {
+						entry.awaiting_counter_commit = false;
+						None
+					} else {
+						Some(entry.state.sign_next_remote_commitment().map_err(map_err)?)
+					};
+					(raa, counter_cs)
+				};
+				inner.pending_messages.push((sender_node_id, PqWireMessage::RevokeAndAck(raa)));
+				if let Some(c) = counter_cs {
+					inner.pending_messages.push((sender_node_id, PqWireMessage::CommitmentSigned(c)));
+				}
+			},
+			PqWireMessage::RevokeAndAck(raa) => {
+				let mut inner = self.inner.lock().unwrap();
+				let entry = inner
+					.channels
+					.get_mut(&raa.channel_id)
+					.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+				if entry.counterparty_node_id != sender_node_id {
+					return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+				}
+				entry.state.receive_revoke_and_ack(&raa).map_err(map_err)?;
+			},
+			PqWireMessage::Shutdown(shutdown) => {
+				let mut inner = self.inner.lock().unwrap();
+				let default_spk = inner.config.default_closing_script.clone();
+				let (reply_shutdown, sig_msg, ev) = {
+					let entry = inner
+						.channels
+						.get_mut(&shutdown.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry.remote_closing_spk = Some(shutdown.scriptpubkey.clone());
+					if entry.closing_fee_sat.is_none() {
+						entry.closing_fee_sat = Some(shutdown.fee_satoshis);
+					}
+					if shutdown.use_emergency_shrincs {
+						entry.closing_emergency = true;
+					}
+					let mut reply_shutdown = None;
+					if entry.local_closing_spk.is_none() {
+						if let Some(spk) = default_spk {
+							entry.local_closing_spk = Some(spk.clone());
+							reply_shutdown = Some(PqShutdownMsg {
+								channel_id: shutdown.channel_id,
+								scriptpubkey: spk,
+								fee_satoshis: entry.closing_fee_sat.unwrap_or(shutdown.fee_satoshis),
+								use_emergency_shrincs: entry.closing_emergency,
+							});
+						}
+					}
+					let (sig_msg, ev) =
+						Self::maybe_advance_cooperative_close(entry).map_err(map_err)?;
+					(reply_shutdown, sig_msg, ev)
+				};
+				if let Some(rs) = reply_shutdown {
+					inner.pending_messages.push((sender_node_id, PqWireMessage::Shutdown(rs)));
+				}
+				if let Some(sig) = sig_msg {
+					inner.pending_messages.push((sender_node_id, PqWireMessage::ClosingSigned(sig)));
+				}
+				if let Some(ev) = ev {
+					inner.pending_events.push(ev);
+				}
+			},
+			PqWireMessage::ClosingSigned(cs) => {
+				let mut inner = self.inner.lock().unwrap();
+				let (sig_msg, ev) = {
+					let entry = inner
+						.channels
+						.get_mut(&cs.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry.pending_remote_closing_sig = Some(cs);
+					Self::maybe_advance_cooperative_close(entry).map_err(map_err)?
+				};
+				if let Some(sig) = sig_msg {
+					inner.pending_messages.push((sender_node_id, PqWireMessage::ClosingSigned(sig)));
+				}
+				if let Some(ev) = ev {
+					inner.pending_events.push(ev);
+				}
+			},
+			PqWireMessage::SpliceInit(init) => {
+				let mut inner = self.inner.lock().unwrap();
+				let ack = {
+					let entry = inner
+						.channels
+						.get_mut(&init.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry.state.receive_pq_splice_init(&init).map_err(map_err)?
+				};
+				inner.pending_messages.push((sender_node_id, PqWireMessage::SpliceAck(ack)));
+			},
+			PqWireMessage::SpliceAck(ack) => {
+				let mut inner = self.inner.lock().unwrap();
+				let ev = {
+					let entry = inner
+						.channels
+						.get_mut(&ack.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					let new_tree = entry.state.receive_pq_splice_ack(&ack).map_err(map_err)?;
+					PqChannelEvent::SpliceReadyToSign {
+						counterparty_node_id: sender_node_id,
+						channel_id: ack.channel_id,
+						new_funding_gen: ack.new_funding_gen,
+						new_funding_script: new_tree.tree.script_pubkey,
+					}
+				};
+				inner.pending_events.push(ev);
+			},
+			PqWireMessage::SpliceLocked(locked) => {
+				let mut inner = self.inner.lock().unwrap();
+				let entry = inner
+					.channels
+					.get_mut(&locked.channel_id)
+					.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+				if entry.counterparty_node_id != sender_node_id {
+					return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+				}
+				entry.pending_remote_splice_locked = Some(locked);
+			},
+		}
+		Ok(())
+	}
+
+	fn get_and_clear_pending_msg(&self) -> Vec<(PublicKey, Self::CustomMessage)> {
+		let mut inner = self.inner.lock().unwrap();
+		core::mem::take(&mut inner.pending_messages)
+	}
+
+	fn peer_disconnected(&self, their_node_id: PublicKey) {
+		self.inner.lock().unwrap().connected_peers.remove(&their_node_id);
+	}
+
+	fn peer_connected(
+		&self, their_node_id: PublicKey, msg: &Init, _inbound: bool,
+	) -> Result<(), ()> {
+		self.inner.lock().unwrap().connected_peers.insert(their_node_id, msg.features.clone());
+		Ok(())
+	}
+
+	fn provided_node_features(&self) -> NodeFeatures {
+		self.advertised_init_features().to_context()
+	}
+
+	fn provided_init_features(&self, _their_node_id: PublicKey) -> InitFeatures {
+		self.advertised_init_features()
 	}
 }
 
@@ -3141,5 +4454,303 @@ mod tests {
 			&g2_ordered,
 			&[],
 		);
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	#[test]
+	fn live_peermanager_pqnoise_coexistence_and_pq_channel_e2e() {
+		use crate::ln::peer_handler::{
+			CompositeCustomMessageHandler, ErroringMessageHandler, IgnoringMessageHandler,
+			MessageHandler, OptionalCustomMessageHandler, PeerManager, SocketDescriptor,
+		};
+		use crate::ln::pq_onion::{
+			construct_pq_onion_packet, peel_pq_onion_hop, PqOnionHopSpec, PqOnionPacket,
+			PqPeeledHop,
+		};
+		use crate::ln::pq_transport::PqTransportKeypair;
+		use crate::sign::{KeysManager, NodeSigner, Recipient};
+		use crate::util::test_utils::TestLogger;
+		use bitcoin::secp256k1::SecretKey;
+
+		#[derive(Clone)]
+		struct TestDesc {
+			id: u16,
+			out: Arc<Mutex<Vec<u8>>>,
+		}
+		impl PartialEq for TestDesc {
+			fn eq(&self, other: &Self) -> bool {
+				self.id == other.id
+			}
+		}
+		impl Eq for TestDesc {}
+		impl core::hash::Hash for TestDesc {
+			fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+				self.id.hash(state);
+			}
+		}
+		impl SocketDescriptor for TestDesc {
+			fn send_data(&mut self, data: &[u8], _continue_read: bool) -> usize {
+				self.out.lock().unwrap().extend_from_slice(data);
+				data.len()
+			}
+			fn disconnect_socket(&mut self) {}
+		}
+
+		struct InMemFactory {
+			seed_prefix: u8,
+			depth: u8,
+		}
+		impl PqChannelSignerFactory for InMemFactory {
+			type Signer = InMemoryPqChannelSigner;
+			fn create_signer(
+				&self, _cp: PublicKey, cid: ChannelId, mode: PqChannelMode,
+			) -> Result<Self::Signer, PqChannelError> {
+				let mut seed = [self.seed_prefix; 32];
+				seed[..16].copy_from_slice(&cid.0[..16]);
+				let store = Arc::new(InMemoryShrincsCounterStore::new());
+				InMemoryPqChannelSigner::new_with_depth(seed, mode, self.depth, 0, store)
+					.map_err(|_| PqChannelError::SignerError)
+			}
+		}
+
+		let km_a = Arc::new(KeysManager::new(&[0x11; 32], 1_700_000_000, 0, true));
+		let km_b = Arc::new(KeysManager::new(&[0x22; 32], 1_700_000_000, 0, true));
+		let km_c = Arc::new(KeysManager::new(&[0x33; 32], 1_700_000_000, 0, true));
+		let id_a = km_a.get_node_id(Recipient::Node).unwrap();
+		let id_b = km_b.get_node_id(Recipient::Node).unwrap();
+		let id_c = km_c.get_node_id(Recipient::Node).unwrap();
+
+		let pq_kp_a = PqTransportKeypair::derive_from_seed(&[0x11; 32]);
+		let pq_kp_b = PqTransportKeypair::derive_from_seed(&[0x22; 32]);
+
+		let bob_close_spk = p2mr_script_pubkey(&[0xbb; 32]);
+		let alice_close_spk = p2mr_script_pubkey(&[0xaa; 32]);
+
+		let pq_mgr_a = Arc::new(PqChannelManager::new(
+			PqChannelManagerConfig {
+				default_closing_script: Some(alice_close_spk.clone()),
+				..Default::default()
+			},
+			InMemFactory { seed_prefix: 0x11, depth: 3 },
+		));
+		let pq_mgr_b = Arc::new(PqChannelManager::new(
+			PqChannelManagerConfig {
+				default_closing_script: Some(bob_close_spk.clone()),
+				..Default::default()
+			},
+			InMemFactory { seed_prefix: 0x22, depth: 3 },
+		));
+
+		let make_pm = |km: Arc<KeysManager>,
+		               pq_mgr: Option<Arc<PqChannelManager<InMemFactory>>>,
+		               kp: Option<PqTransportKeypair>,
+		               ephem: u8| {
+			let pm = PeerManager::new(
+				MessageHandler {
+					chan_handler: ErroringMessageHandler::new(),
+					route_handler: IgnoringMessageHandler {},
+					onion_message_handler: IgnoringMessageHandler {},
+					custom_message_handler: CompositeCustomMessageHandler::new(
+						IgnoringMessageHandler {},
+						OptionalCustomMessageHandler(pq_mgr),
+					),
+					send_only_message_handler: IgnoringMessageHandler {},
+				},
+				1_700_000_000,
+				&[ephem; 32],
+				Arc::new(TestLogger::new()),
+				km,
+			);
+			pm.set_pq_transport_keypair(kp);
+			pm
+		};
+
+		let pm_a = make_pm(km_a, Some(pq_mgr_a.clone()), Some(pq_kp_a.clone()), 0x41);
+		let pm_b = make_pm(km_b, Some(pq_mgr_b.clone()), Some(pq_kp_b.clone()), 0x42);
+		let pm_c = make_pm(km_c, None, None, 0x43);
+
+		// Helper to pump wire buffers between two PeerManagers until quiescent.
+		let pump = |pm1: &PeerManager<_, _, _, _, _, _, _, _>,
+		            d1: &mut TestDesc,
+		            pm2: &PeerManager<_, _, _, _, _, _, _, _>,
+		            d2: &mut TestDesc| {
+			for _ in 0..16 {
+				pm1.process_events();
+				pm2.process_events();
+				let b1 = core::mem::take(&mut *d1.out.lock().unwrap());
+				let b2 = core::mem::take(&mut *d2.out.lock().unwrap());
+				if b1.is_empty() && b2.is_empty() {
+					break;
+				}
+				if !b1.is_empty() {
+					pm2.read_event(d2, &b1).unwrap();
+				}
+				if !b2.is_empty() {
+					pm1.read_event(d1, &b2).unwrap();
+				}
+			}
+		};
+
+		// 1. Alice connects to Bob using LIVE hybrid PQNoise (version 0x01)!
+		let mut desc_ab = TestDesc { id: 1, out: Arc::new(Mutex::new(Vec::new())) };
+		let mut desc_ba = TestDesc { id: 2, out: Arc::new(Mutex::new(Vec::new())) };
+		let act1_pq = pm_a
+			.new_outbound_connection_pq(id_b, pq_kp_b.encapsulation_key_bytes(), desc_ab.clone(), None)
+			.unwrap();
+		assert_eq!(act1_pq.len(), crate::ln::pq_transport::PQ_ACT_ONE_LEN);
+		pm_b.new_inbound_connection(desc_ba.clone(), None).unwrap();
+		// Feed Act 1 in two chunks (first 60 bytes then remainder) to test streaming 0x01 upgrade!
+		pm_b.read_event(&mut desc_ba, &act1_pq[..60]).unwrap();
+		pm_b.read_event(&mut desc_ba, &act1_pq[60..]).unwrap();
+		pump(&pm_a, &mut desc_ab, &pm_b, &mut desc_ba);
+
+		assert_eq!(pm_a.peer_uses_pq_transport(&id_b), Some(true));
+		assert_eq!(pm_b.peer_uses_pq_transport(&id_a), Some(true));
+		let peer_b_view = pm_a.peer_by_node_id(&id_b).expect("Alice connected to Bob");
+		assert!(peer_b_view.init_features.supports_pq_transport_mlkem());
+		assert!(peer_b_view.init_features.supports_pq_onion_mlkem());
+		assert!(peer_b_view.init_features.supports_p2mr_hashstone_tree());
+
+		// 2. Charlie connects to the SAME inbound Bob using classical BOLT 8 (0x00) simultaneously!
+		let mut desc_cb = TestDesc { id: 3, out: Arc::new(Mutex::new(Vec::new())) };
+		let mut desc_bc = TestDesc { id: 4, out: Arc::new(Mutex::new(Vec::new())) };
+		let act1_classical = pm_c.new_outbound_connection(id_b, desc_cb.clone(), None).unwrap();
+		assert_eq!(act1_classical.len(), 50);
+		pm_b.new_inbound_connection(desc_bc.clone(), None).unwrap();
+		pm_b.read_event(&mut desc_bc, &act1_classical).unwrap();
+		pump(&pm_c, &mut desc_cb, &pm_b, &mut desc_bc);
+
+		assert_eq!(pm_b.peer_uses_pq_transport(&id_c), Some(false));
+		assert_eq!(pm_c.peer_uses_pq_transport(&id_b), Some(false));
+
+		// 3. Alice opens a live HashstoneTree PQ channel to Bob over the encrypted PQNoise link!
+		let cid = ChannelId([0xee; 32]);
+		let negotiated = pq_mgr_a
+			.initiate_channel(id_b, cid, 1_000_000, 100_000_000, None)
+			.unwrap();
+		assert_eq!(negotiated.channel_crypto_type(), ChannelCryptoType::P2mrHashstoneTree);
+		pump(&pm_a, &mut desc_ab, &pm_b, &mut desc_ba);
+
+		let events_a = pq_mgr_a.get_and_clear_pending_events();
+		let funding_spk = match events_a.as_slice() {
+			[PqChannelEvent::FundingGenerationReady { output_script, channel_value_satoshis, .. }] => {
+				assert_eq!(*channel_value_satoshis, 1_000_000);
+				assert_eq!(output_script.len(), 34);
+				assert_eq!(output_script.as_bytes()[0], 0x52); // OP_2 witness v2 P2MR
+				output_script.clone()
+			},
+			other => panic!("expected FundingGenerationReady, got {:?}", other),
+		};
+		assert_eq!(funding_spk.len(), 34);
+
+		// Fund & mark confirmed on both peers.
+		let outpoint = OutPoint { txid: Txid::from_slice(&[0x77; 32]).unwrap(), vout: 0 };
+		pq_mgr_a.funding_transaction_generated(cid, outpoint).unwrap();
+		pump(&pm_a, &mut desc_ab, &pm_b, &mut desc_ba);
+		pq_mgr_a.mark_funding_confirmed(cid).unwrap();
+		pq_mgr_b.mark_funding_confirmed(cid).unwrap();
+		pump(&pm_a, &mut desc_ab, &pm_b, &mut desc_ba);
+
+		assert!(pq_mgr_a
+			.get_and_clear_pending_events()
+			.iter()
+			.any(|e| matches!(e, PqChannelEvent::ChannelReady { .. })));
+		assert!(pq_mgr_b
+			.get_and_clear_pending_events()
+			.iter()
+			.any(|e| matches!(e, PqChannelEvent::ChannelReady { .. })));
+
+		// 4. Send an HTLC carrying a real ML-KEM-768 PqOnionPacket over live PQNoise!
+		let preimage = PaymentPreimage([0x5a; 32]);
+		let payment_hash = PaymentHash(*Sha256::hash(&preimage.0).as_byte_array());
+		let hop_payload = b"shrincsnet-live-pq-onion-payload".to_vec();
+		let (pq_onion, _) = construct_pq_onion_packet(
+			&[PqOnionHopSpec {
+				node_id: id_b,
+				mlkem_ek: pq_kp_b.encapsulation_key_bytes(),
+				payload: hop_payload.clone(),
+				encaps_seed: [0x62; 32],
+			}],
+			&SecretKey::from_slice(&[0x61; 32]).unwrap(),
+			&payment_hash.0,
+		)
+		.unwrap();
+		let mut pq_onion_wire = Vec::new();
+		pq_onion.write(&mut pq_onion_wire).unwrap();
+		let htlc_id = pq_mgr_a
+			.send_htlc(cid, 50_000_000, payment_hash, 500_000, pq_onion_wire)
+			.unwrap();
+		pump(&pm_a, &mut desc_ab, &pm_b, &mut desc_ba);
+
+		// Bob receives the HTLC, decapsulates the ML-KEM-768 PQ onion, and fulfills!
+		let events_b = pq_mgr_b.get_and_clear_pending_events();
+		match events_b.as_slice() {
+			[PqChannelEvent::HtlcReceived {
+				htlc_id: recv_id,
+				amount_msat,
+				pq_onion_bytes,
+				..
+			}] => {
+				assert_eq!(*recv_id, htlc_id);
+				assert_eq!(*amount_msat, 50_000_000);
+				let decoded_onion = PqOnionPacket::read(&mut &pq_onion_bytes[..]).unwrap();
+				let km_b_peel = KeysManager::new(&[0x22; 32], 1_700_000_000, 0, true);
+				let peeled =
+					peel_pq_onion_hop(&decoded_onion, &km_b_peel, &pq_kp_b, &payment_hash.0)
+						.unwrap();
+				match peeled {
+					PqPeeledHop::Final { payload, .. } => assert_eq!(payload, hop_payload),
+					other => panic!("expected Final PQ onion hop, got {:?}", other),
+				}
+			},
+			other => panic!("expected HtlcReceived, got {:?}", other),
+		}
+
+		pq_mgr_b.fulfill_htlc(cid, htlc_id, preimage).unwrap();
+		pump(&pm_a, &mut desc_ab, &pm_b, &mut desc_ba);
+		assert!(pq_mgr_a
+			.get_and_clear_pending_events()
+			.iter()
+			.any(|e| matches!(e, PqChannelEvent::HtlcFulfilled { payment_preimage, .. } if *payment_preimage == preimage)));
+
+		let chans_a = pq_mgr_a.list_channels();
+		assert_eq!(chans_a.len(), 1);
+		assert_eq!(chans_a[0].local_balance_msat, 850_000_000);
+		assert_eq!(chans_a[0].remote_balance_msat, 150_000_000);
+		// HashstoneTree normal path consumed 0 SHRINCS counters!
+		assert_eq!(chans_a[0].shrincs_funding_remaining, Some(8));
+
+		// 5. Cooperatively close over live PQNoise using the SHRINCS quantum-emergency leaf!
+		pq_mgr_a.close_channel(cid, alice_close_spk, 500, true).unwrap();
+		pump(&pm_a, &mut desc_ab, &pm_b, &mut desc_ba);
+
+		let close_ev_a = pq_mgr_a.get_and_clear_pending_events();
+		let close_ev_b = pq_mgr_b.get_and_clear_pending_events();
+		let tx_a = match close_ev_a.as_slice() {
+			[PqChannelEvent::ClosingTxReadyToBroadcast {
+				closing_tx,
+				emergency_shrincs_leaf,
+				..
+			}] => {
+				assert!(*emergency_shrincs_leaf);
+				closing_tx.clone()
+			},
+			other => panic!("expected ClosingTxReadyToBroadcast on Alice, got {:?}", other),
+		};
+		let tx_b = match close_ev_b.as_slice() {
+			[PqChannelEvent::ClosingTxReadyToBroadcast {
+				closing_tx,
+				emergency_shrincs_leaf,
+				..
+			}] => {
+				assert!(*emergency_shrincs_leaf);
+				closing_tx.clone()
+			},
+			other => panic!("expected ClosingTxReadyToBroadcast on Bob, got {:?}", other),
+		};
+		assert_eq!(tx_a.compute_txid(), tx_b.compute_txid());
+		assert_eq!(pq_mgr_a.list_channels()[0].phase, PqChannelPhase::Closed);
+		// Emergency SHRINCS leaf consumed exactly 1 SHRINCS funding counter on each side.
+		assert_eq!(pq_mgr_a.list_channels()[0].shrincs_funding_remaining, Some(7));
 	}
 }

@@ -90,6 +90,8 @@ enum NoiseState {
 		directional_state: DirectionalNoiseState,
 		bidirectional_state: BidirectionalNoiseState,
 	},
+	#[cfg(feature = "pq_p2p")]
+	PqInProgress(crate::ln::pq_transport::PqPeerChannelEncryptor),
 	Finished {
 		sk: [u8; 32],
 		sn: u64,
@@ -104,6 +106,8 @@ pub struct PeerChannelEncryptor {
 	their_node_id: Option<PublicKey>, // filled in for outbound, or inbound after noise_state is Finished
 
 	noise_state: NoiseState,
+	#[cfg(feature = "pq_p2p")]
+	used_pq_transport: bool,
 }
 
 impl PeerChannelEncryptor {
@@ -122,6 +126,8 @@ impl PeerChannelEncryptor {
 				directional_state: DirectionalNoiseState::Outbound { ie: ephemeral_key },
 				bidirectional_state: BidirectionalNoiseState { h, ck: NOISE_CK },
 			},
+			#[cfg(feature = "pq_p2p")]
+			used_pq_transport: false,
 		}
 	}
 
@@ -143,7 +149,151 @@ impl PeerChannelEncryptor {
 				},
 				bidirectional_state: BidirectionalNoiseState { h, ck: NOISE_CK },
 			},
+			#[cfg(feature = "pq_p2p")]
+			used_pq_transport: false,
 		}
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	pub fn new_outbound_pq(
+		their_node_id: PublicKey,
+		their_mlkem_ek: [u8; crate::ln::pq_transport::MLKEM768_EK_LEN], ephemeral_key: SecretKey,
+	) -> Result<PeerChannelEncryptor, LightningError> {
+		let pq = crate::ln::pq_transport::PqPeerChannelEncryptor::new_outbound(
+			their_node_id,
+			their_mlkem_ek,
+			ephemeral_key,
+		)
+		.map_err(|e| LightningError {
+			err: format!("Failed to initialize hybrid PQ outbound handshake: {:?}", e),
+			action: msgs::ErrorAction::DisconnectPeer { msg: None },
+		})?;
+		Ok(PeerChannelEncryptor {
+			their_node_id: Some(their_node_id),
+			noise_state: NoiseState::PqInProgress(pq),
+			used_pq_transport: true,
+		})
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	pub fn upgrade_inbound_to_pq<NS: NodeSigner>(
+		&mut self, node_signer: &NS, our_mlkem: crate::ln::pq_transport::PqTransportKeypair,
+	) -> Result<(), LightningError> {
+		let pq = crate::ln::pq_transport::PqPeerChannelEncryptor::new_inbound(
+			node_signer,
+			our_mlkem,
+		)
+		.map_err(|e| LightningError {
+			err: format!("Failed to initialize hybrid PQ inbound handshake: {:?}", e),
+			action: msgs::ErrorAction::DisconnectPeer { msg: None },
+		})?;
+		self.noise_state = NoiseState::PqInProgress(pq);
+		self.used_pq_transport = true;
+		Ok(())
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	pub fn is_pq_in_progress(&self) -> bool {
+		matches!(self.noise_state, NoiseState::PqInProgress(_))
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	pub fn is_pq_transport(&self) -> bool {
+		self.used_pq_transport
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	pub fn get_pq_act_one(
+		&mut self, encaps_seed: &[u8; 32], eph_kem_d: [u8; 32], eph_kem_z: [u8; 32],
+	) -> Result<Vec<u8>, LightningError> {
+		match &mut self.noise_state {
+			NoiseState::PqInProgress(pq) => {
+				pq.get_act_one(encaps_seed, eph_kem_d, eph_kem_z).map_err(|e| LightningError {
+					err: format!("Hybrid PQ Act 1 generation failed: {:?}", e),
+					action: msgs::ErrorAction::DisconnectPeer { msg: None },
+				})
+			},
+			_ => Err(LightningError {
+				err: "Expected hybrid PQ handshake state for Act 1".to_owned(),
+				action: msgs::ErrorAction::DisconnectPeer { msg: None },
+			}),
+		}
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	pub fn process_pq_act_one_with_keys<NS: NodeSigner>(
+		&mut self, act_one: &[u8], node_signer: &NS, our_ephemeral: SecretKey,
+		eph_encaps_seed: &[u8; 32],
+	) -> Result<Vec<u8>, LightningError> {
+		match &mut self.noise_state {
+			NoiseState::PqInProgress(pq) => pq
+				.process_act_one_with_keys(act_one, node_signer, our_ephemeral, eph_encaps_seed)
+				.map_err(|e| LightningError {
+					err: format!("Hybrid PQ Act 1 failed: {:?}", e),
+					action: msgs::ErrorAction::DisconnectPeer { msg: None },
+				}),
+			_ => Err(LightningError {
+				err: "Expected hybrid PQ handshake state for inbound Act 1".to_owned(),
+				action: msgs::ErrorAction::DisconnectPeer { msg: None },
+			}),
+		}
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	pub fn process_pq_act_two<NS: NodeSigner>(
+		&mut self, act_two: &[u8], node_signer: &NS,
+	) -> Result<(Vec<u8>, PublicKey), LightningError> {
+		let (act_three, sk, rk, ck) = match &mut self.noise_state {
+			NoiseState::PqInProgress(pq) => {
+				let act_three = pq.process_act_two(act_two, node_signer).map_err(|e| {
+					LightningError {
+						err: format!("Hybrid PQ Act 2 failed: {:?}", e),
+						action: msgs::ErrorAction::DisconnectPeer { msg: None },
+					}
+				})?;
+				let (sk, rk, ck) = pq.finished_transport_keys().ok_or_else(|| LightningError {
+					err: "Hybrid PQ Act 2 did not finish handshake".to_owned(),
+					action: msgs::ErrorAction::DisconnectPeer { msg: None },
+				})?;
+				(act_three, sk, rk, ck)
+			},
+			_ => {
+				return Err(LightningError {
+					err: "Expected hybrid PQ handshake state for Act 2".to_owned(),
+					action: msgs::ErrorAction::DisconnectPeer { msg: None },
+				})
+			},
+		};
+		self.noise_state = NoiseState::Finished { sk, sn: 0, sck: ck, rk, rn: 0, rck: ck };
+		Ok((act_three, self.their_node_id.unwrap()))
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	pub fn process_pq_act_three(&mut self, act_three: &[u8]) -> Result<PublicKey, LightningError> {
+		let (their_node_id, sk, rk, ck) = match &mut self.noise_state {
+			NoiseState::PqInProgress(pq) => {
+				let their_node_id = pq.process_act_three(act_three).map_err(|e| {
+					LightningError {
+						err: format!("Hybrid PQ Act 3 failed: {:?}", e),
+						action: msgs::ErrorAction::DisconnectPeer { msg: None },
+					}
+				})?;
+				let (sk, rk, ck) = pq.finished_transport_keys().ok_or_else(|| LightningError {
+					err: "Hybrid PQ Act 3 did not finish handshake".to_owned(),
+					action: msgs::ErrorAction::DisconnectPeer { msg: None },
+				})?;
+				(their_node_id, sk, rk, ck)
+			},
+			_ => {
+				return Err(LightningError {
+					err: "Expected hybrid PQ handshake state for Act 3".to_owned(),
+					action: msgs::ErrorAction::DisconnectPeer { msg: None },
+				})
+			},
+		};
+		self.their_node_id = Some(their_node_id);
+		self.noise_state = NoiseState::Finished { sk, sn: 0, sck: ck, rk, rn: 0, rck: ck };
+		Ok(their_node_id)
 	}
 
 	#[inline]
@@ -633,6 +783,8 @@ impl PeerChannelEncryptor {
 				&NoiseStep::PostActOne => NextNoiseStep::ActTwo,
 				&NoiseStep::PostActTwo => NextNoiseStep::ActThree,
 			},
+			#[cfg(feature = "pq_p2p")]
+			NoiseState::PqInProgress(ref pq) => pq.next_noise_step(),
 			NoiseState::Finished { .. } => NextNoiseStep::NoiseComplete,
 		}
 	}
@@ -640,6 +792,8 @@ impl PeerChannelEncryptor {
 	pub fn is_ready_for_encryption(&self) -> bool {
 		match self.noise_state {
 			NoiseState::InProgress { .. } => false,
+			#[cfg(feature = "pq_p2p")]
+			NoiseState::PqInProgress(_) => false,
 			NoiseState::Finished { .. } => true,
 		}
 	}
