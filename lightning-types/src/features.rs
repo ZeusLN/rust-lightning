@@ -178,11 +178,11 @@ mod sealed {
 			,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
 			,
 			// Byte 125 (bits 1000..1007)
-			P2mrHashcoverHybrid | P2mrHashcoverShrincs | P2mrHashcoverMusig2 | PqTransportMlkem,
+			PqTransportMlkem,
 			// Byte 126 (bits 1008..1015)
-			PqOnionMlkem | P2mrHashstoneTriple | P2mrHashstoneP521Shrincs | P2mrHashstoneEccP521,
-			// Byte 127 (bits 1016..1019)
-			P2mrHashstoneP521 | P2mrHashstoneTree,
+			PqOnionMlkem,
+			// Byte 127 (bits 1016..1023)
+			P2mrHashstoneTree | P2mrP521Tree,
 		]
 	);
 	define_context!(
@@ -216,11 +216,11 @@ mod sealed {
 			,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
 			,
 			// Byte 125 (bits 1000..1007)
-			P2mrHashcoverHybrid | P2mrHashcoverShrincs | P2mrHashcoverMusig2 | PqTransportMlkem,
+			PqTransportMlkem,
 			// Byte 126 (bits 1008..1015)
-			PqOnionMlkem | P2mrHashstoneTriple | P2mrHashstoneP521Shrincs | P2mrHashstoneEccP521,
-			// Byte 127 (bits 1016..1019)
-			P2mrHashstoneP521 | P2mrHashstoneTree,
+			PqOnionMlkem,
+			// Byte 127 (bits 1016..1023)
+			P2mrHashstoneTree | P2mrP521Tree,
 		]
 	);
 	define_context!(ChannelContext, []);
@@ -284,15 +284,11 @@ mod sealed {
 		,,,,,,,,,,
 		// Byte 17
 		AnchorZeroFeeCommitmentsStaging,
-		// Byte 18 - 124 (107 empty bytes)
-		,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+		// Byte 18 - 126 (109 empty bytes)
+		,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
 		,
-		// Byte 125 (bits 1000..1005)
-		P2mrHashcoverHybrid | P2mrHashcoverShrincs | P2mrHashcoverMusig2,
-		// Byte 126 (bits 1010..1015)
-		P2mrHashstoneTriple | P2mrHashstoneP521Shrincs | P2mrHashstoneEccP521,
-		// Byte 127 (bits 1016..1019)
-		P2mrHashstoneP521 | P2mrHashstoneTree,
+		// Byte 127 (bits 1016..1023)
+		P2mrHashstoneTree | P2mrP521Tree,
 	]);
 
 	/// Defines a feature with the given bits for the specified [`Context`]s. The generated trait is
@@ -774,39 +770,6 @@ mod sealed {
 		requires_dns_resolution
 	);
 	define_feature!(
-		1001,
-		P2mrHashcoverHybrid,
-		[InitContext, NodeContext, ChannelTypeContext],
-		"Experimental feature flags for double-bagged Hashcover P2MR Hybrid (SHRINCS + secp256k1) channels with zero-fee TRUC v3 commitments.",
-		set_p2mr_hashcover_hybrid_optional,
-		set_p2mr_hashcover_hybrid_required,
-		clear_p2mr_hashcover_hybrid,
-		supports_p2mr_hashcover_hybrid,
-		requires_p2mr_hashcover_hybrid
-	);
-	define_feature!(
-		1003,
-		P2mrHashcoverShrincs,
-		[InitContext, NodeContext, ChannelTypeContext],
-		"Experimental feature flags for pure SHRINCS Hashcover P2MR channels with zero-fee TRUC v3 commitments.",
-		set_p2mr_hashcover_shrincs_optional,
-		set_p2mr_hashcover_shrincs_required,
-		clear_p2mr_hashcover_shrincs,
-		supports_p2mr_hashcover_shrincs,
-		requires_p2mr_hashcover_shrincs
-	);
-	define_feature!(
-		1005,
-		P2mrHashcoverMusig2,
-		[InitContext, NodeContext, ChannelTypeContext],
-		"Experimental feature flags for Hashcover P2MR Hybrid (MuSig2 + SHRINCS) channels with zero-fee TRUC v3 commitments.",
-		set_p2mr_hashcover_musig2_optional,
-		set_p2mr_hashcover_musig2_required,
-		clear_p2mr_hashcover_musig2,
-		supports_p2mr_hashcover_musig2,
-		requires_p2mr_hashcover_musig2
-	);
-	define_feature!(
 		1007,
 		PqTransportMlkem,
 		[InitContext, NodeContext],
@@ -829,59 +792,26 @@ mod sealed {
 		requires_pq_onion_mlkem
 	);
 	define_feature!(
-		1011,
-		P2mrHashstoneTriple,
-		[InitContext, NodeContext, ChannelTypeContext],
-		"Experimental feature flags for triple-bagged Hashstone P2MR (secp256k1 + P-521 + SHRINCS) channels with zero-fee TRUC v3 commitments.",
-		set_p2mr_hashstone_triple_optional,
-		set_p2mr_hashstone_triple_required,
-		clear_p2mr_hashstone_triple,
-		supports_p2mr_hashstone_triple,
-		requires_p2mr_hashstone_triple
-	);
-	define_feature!(
-		1013,
-		P2mrHashstoneP521Shrincs,
-		[InitContext, NodeContext, ChannelTypeContext],
-		"Experimental feature flags for double-bagged Hashstone P2MR (P-521 + SHRINCS) channels with zero-fee TRUC v3 commitments.",
-		set_p2mr_hashstone_p521_shrincs_optional,
-		set_p2mr_hashstone_p521_shrincs_required,
-		clear_p2mr_hashstone_p521_shrincs,
-		supports_p2mr_hashstone_p521_shrincs,
-		requires_p2mr_hashstone_p521_shrincs
-	);
-	define_feature!(
-		1015,
-		P2mrHashstoneEccP521,
-		[InitContext, NodeContext, ChannelTypeContext],
-		"Experimental feature flags for stateless double-bagged Hashstone P2MR (secp256k1 + P-521) channels with zero-fee TRUC v3 commitments.",
-		set_p2mr_hashstone_ecc_p521_optional,
-		set_p2mr_hashstone_ecc_p521_required,
-		clear_p2mr_hashstone_ecc_p521,
-		supports_p2mr_hashstone_ecc_p521,
-		requires_p2mr_hashstone_ecc_p521
-	);
-	define_feature!(
-		1017,
-		P2mrHashstoneP521,
-		[InitContext, NodeContext, ChannelTypeContext],
-		"Experimental feature flags for stateless pure P-521 Hashstone P2MR channels with zero-fee TRUC v3 commitments.",
-		set_p2mr_hashstone_p521_optional,
-		set_p2mr_hashstone_p521_required,
-		clear_p2mr_hashstone_p521,
-		supports_p2mr_hashstone_p521,
-		requires_p2mr_hashstone_p521
-	);
-	define_feature!(
 		1019,
 		P2mrHashstoneTree,
 		[InitContext, NodeContext, ChannelTypeContext],
-		"Experimental feature flags for 2-leaf Hashstone P2MR channels (stateless secp256k1 + P-521 normal path with SHRINCS quantum-emergency fallback leaf) and zero-fee TRUC v3 commitments.",
+		"Experimental feature flags for Tier 1 2-leaf Hashstone P2MR channels (secp256k1 + P-521 MuSig2 fast leaf with triple-bagged secp256k1 + P-521 + SHRINCS quantum-emergency leaf) and zero-fee TRUC v3 commitments.",
 		set_p2mr_hashstone_tree_optional,
 		set_p2mr_hashstone_tree_required,
 		clear_p2mr_hashstone_tree,
 		supports_p2mr_hashstone_tree,
 		requires_p2mr_hashstone_tree
+	);
+	define_feature!(
+		1021,
+		P2mrP521Tree,
+		[InitContext, NodeContext, ChannelTypeContext],
+		"Experimental feature flags for Tier 2 2-leaf P-521 P2MR channels (P-521 MuSig2 fast leaf with P-521 + SHRINCS quantum-emergency leaf) and zero-fee TRUC v3 commitments.",
+		set_p2mr_p521_tree_optional,
+		set_p2mr_p521_tree_required,
+		clear_p2mr_p521_tree,
+		supports_p2mr_p521_tree,
+		requires_p2mr_p521_tree
 	);
 
 	// Note: update the module-level docs when a new feature bit is added!
@@ -1243,83 +1173,27 @@ impl ChannelTypeFeatures {
 		ret
 	}
 
-	/// Constructs a [`ChannelTypeFeatures`] for a Hashcover `0xc0` double-bagged hybrid
-	/// (`SHRINCS + secp256k1`) P2MR channel with zero-fee TRUC v3 commitments and P2A anchors.
-	pub fn p2mr_hashcover_hybrid() -> Self {
-		let mut ret = Self::anchors_zero_fee_commitments();
-		<sealed::ChannelTypeContext as sealed::P2mrHashcoverHybrid>::set_required_bit(&mut ret);
-		ret
-	}
-
-	/// Constructs a [`ChannelTypeFeatures`] for a pure SHRINCS Hashcover `0xc0` P2MR channel
-	/// with zero-fee TRUC v3 commitments and P2A anchors.
-	pub fn p2mr_hashcover_shrincs() -> Self {
-		let mut ret = Self::anchors_zero_fee_commitments();
-		<sealed::ChannelTypeContext as sealed::P2mrHashcoverShrincs>::set_required_bit(&mut ret);
-		ret
-	}
-
-	/// Constructs a [`ChannelTypeFeatures`] for a Hashcover `0xc0` MuSig2 + SHRINCS hybrid
-	/// P2MR channel with zero-fee TRUC v3 commitments and P2A anchors.
-	pub fn p2mr_hashcover_musig2() -> Self {
-		let mut ret = Self::anchors_zero_fee_commitments();
-		<sealed::ChannelTypeContext as sealed::P2mrHashcoverMusig2>::set_required_bit(&mut ret);
-		ret
-	}
-
-	/// Constructs a [`ChannelTypeFeatures`] for a Hashstone `0xc0` triple-bagged
-	/// (`secp256k1 + P-521 + SHRINCS`) P2MR channel with zero-fee TRUC v3 commitments and P2A.
-	pub fn p2mr_hashstone_triple() -> Self {
-		let mut ret = Self::anchors_zero_fee_commitments();
-		<sealed::ChannelTypeContext as sealed::P2mrHashstoneTriple>::set_required_bit(&mut ret);
-		ret
-	}
-
-	/// Constructs a [`ChannelTypeFeatures`] for a Hashstone `0xc0` double-bagged
-	/// (`P-521 + SHRINCS`) P2MR channel with zero-fee TRUC v3 commitments and P2A anchors.
-	pub fn p2mr_hashstone_p521_shrincs() -> Self {
-		let mut ret = Self::anchors_zero_fee_commitments();
-		<sealed::ChannelTypeContext as sealed::P2mrHashstoneP521Shrincs>::set_required_bit(
-			&mut ret,
-		);
-		ret
-	}
-
-	/// Constructs a [`ChannelTypeFeatures`] for a stateless Hashstone `0xc0` double-bagged
-	/// (`secp256k1 + P-521`) P2MR channel with zero-fee TRUC v3 commitments and P2A anchors.
-	pub fn p2mr_hashstone_ecc_p521() -> Self {
-		let mut ret = Self::anchors_zero_fee_commitments();
-		<sealed::ChannelTypeContext as sealed::P2mrHashstoneEccP521>::set_required_bit(&mut ret);
-		ret
-	}
-
-	/// Constructs a [`ChannelTypeFeatures`] for a stateless pure P-521 Hashstone `0xc0`
-	/// P2MR channel with zero-fee TRUC v3 commitments and P2A anchors.
-	pub fn p2mr_hashstone_p521() -> Self {
-		let mut ret = Self::anchors_zero_fee_commitments();
-		<sealed::ChannelTypeContext as sealed::P2mrHashstoneP521>::set_required_bit(&mut ret);
-		ret
-	}
-
-	/// Constructs a [`ChannelTypeFeatures`] for a 2-leaf Hashstone `0xc0` P2MR channel
-	/// (stateless `secp256k1 + P-521` normal path + `SHRINCS` quantum-emergency fallback leaf)
-	/// with zero-fee TRUC v3 commitments and P2A anchors.
+	/// Constructs a [`ChannelTypeFeatures`] for a Tier 1 2-leaf Hashstone `0xc0` P2MR channel
+	/// (`secp256k1 + P-521` MuSig2 fast leaf + triple-bagged `secp256k1 + P-521 + SHRINCS`
+	/// quantum-emergency leaf) with zero-fee TRUC v3 commitments and P2A anchors.
 	pub fn p2mr_hashstone_tree() -> Self {
 		let mut ret = Self::anchors_zero_fee_commitments();
 		<sealed::ChannelTypeContext as sealed::P2mrHashstoneTree>::set_required_bit(&mut ret);
 		ret
 	}
 
-	/// Returns true if this channel type uses a BIP 360 P2MR Hashcover or Hashstone format.
+	/// Constructs a [`ChannelTypeFeatures`] for a Tier 2 2-leaf P-521 `0xc0` P2MR channel
+	/// (`P-521` MuSig2 fast leaf + `P-521 + SHRINCS` quantum-emergency leaf) with zero-fee
+	/// TRUC v3 commitments and P2A anchors.
+	pub fn p2mr_p521_tree() -> Self {
+		let mut ret = Self::anchors_zero_fee_commitments();
+		<sealed::ChannelTypeContext as sealed::P2mrP521Tree>::set_required_bit(&mut ret);
+		ret
+	}
+
+	/// Returns true if this channel type uses a BIP 360 P2MR post-quantum format.
 	pub fn is_p2mr(&self) -> bool {
-		self.supports_p2mr_hashcover_hybrid()
-			|| self.supports_p2mr_hashcover_shrincs()
-			|| self.supports_p2mr_hashcover_musig2()
-			|| self.supports_p2mr_hashstone_triple()
-			|| self.supports_p2mr_hashstone_p521_shrincs()
-			|| self.supports_p2mr_hashstone_ecc_p521()
-			|| self.supports_p2mr_hashstone_p521()
-			|| self.supports_p2mr_hashstone_tree()
+		self.supports_p2mr_hashstone_tree() || self.supports_p2mr_p521_tree()
 	}
 
 	/// Returns true if this channel type uses zero-fee TRUC v3 commitments with P2A anchors.
@@ -1329,22 +1203,10 @@ impl ChannelTypeFeatures {
 
 	/// Classifies this channel type into the canonical [`ChannelCryptoType`].
 	pub fn channel_crypto_type(&self) -> ChannelCryptoType {
-		if self.supports_p2mr_hashstone_triple() {
-			ChannelCryptoType::P2mrTripleBagged
-		} else if self.supports_p2mr_hashstone_p521_shrincs() {
-			ChannelCryptoType::P2mrP521Shrincs
-		} else if self.supports_p2mr_hashstone_tree() {
+		if self.supports_p2mr_hashstone_tree() {
 			ChannelCryptoType::P2mrHashstoneTree
-		} else if self.supports_p2mr_hashcover_musig2() {
-			ChannelCryptoType::P2mrMusig2
-		} else if self.supports_p2mr_hashcover_hybrid() {
-			ChannelCryptoType::P2mrHybrid
-		} else if self.supports_p2mr_hashcover_shrincs() {
-			ChannelCryptoType::P2mrShrincs
-		} else if self.supports_p2mr_hashstone_ecc_p521() {
-			ChannelCryptoType::P2mrEccP521
-		} else if self.supports_p2mr_hashstone_p521() {
-			ChannelCryptoType::P2mrP521
+		} else if self.supports_p2mr_p521_tree() {
+			ChannelCryptoType::P2mrP521Tree
 		} else if self.supports_taproot() {
 			ChannelCryptoType::P2tr
 		} else {
@@ -1357,35 +1219,11 @@ impl ChannelTypeFeatures {
 		crypto_type: ChannelCryptoType, our_init: &InitFeatures, their_init: &InitFeatures,
 	) -> bool {
 		match crypto_type {
-			ChannelCryptoType::P2mrTripleBagged => {
-				our_init.supports_p2mr_hashstone_triple()
-					&& their_init.supports_p2mr_hashstone_triple()
-			},
-			ChannelCryptoType::P2mrP521Shrincs => {
-				our_init.supports_p2mr_hashstone_p521_shrincs()
-					&& their_init.supports_p2mr_hashstone_p521_shrincs()
-			},
 			ChannelCryptoType::P2mrHashstoneTree => {
 				our_init.supports_p2mr_hashstone_tree() && their_init.supports_p2mr_hashstone_tree()
 			},
-			ChannelCryptoType::P2mrHybrid => {
-				our_init.supports_p2mr_hashcover_hybrid()
-					&& their_init.supports_p2mr_hashcover_hybrid()
-			},
-			ChannelCryptoType::P2mrMusig2 => {
-				our_init.supports_p2mr_hashcover_musig2()
-					&& their_init.supports_p2mr_hashcover_musig2()
-			},
-			ChannelCryptoType::P2mrShrincs => {
-				our_init.supports_p2mr_hashcover_shrincs()
-					&& their_init.supports_p2mr_hashcover_shrincs()
-			},
-			ChannelCryptoType::P2mrEccP521 => {
-				our_init.supports_p2mr_hashstone_ecc_p521()
-					&& their_init.supports_p2mr_hashstone_ecc_p521()
-			},
-			ChannelCryptoType::P2mrP521 => {
-				our_init.supports_p2mr_hashstone_p521() && their_init.supports_p2mr_hashstone_p521()
+			ChannelCryptoType::P2mrP521Tree => {
+				our_init.supports_p2mr_p521_tree() && their_init.supports_p2mr_p521_tree()
 			},
 			ChannelCryptoType::P2tr | ChannelCryptoType::P2wsh => false,
 		}
@@ -1395,14 +1233,8 @@ impl ChannelTypeFeatures {
 	/// or `None` for classical types.
 	pub fn from_p2mr_crypto_type(crypto_type: ChannelCryptoType) -> Option<Self> {
 		match crypto_type {
-			ChannelCryptoType::P2mrTripleBagged => Some(Self::p2mr_hashstone_triple()),
-			ChannelCryptoType::P2mrP521Shrincs => Some(Self::p2mr_hashstone_p521_shrincs()),
 			ChannelCryptoType::P2mrHashstoneTree => Some(Self::p2mr_hashstone_tree()),
-			ChannelCryptoType::P2mrHybrid => Some(Self::p2mr_hashcover_hybrid()),
-			ChannelCryptoType::P2mrMusig2 => Some(Self::p2mr_hashcover_musig2()),
-			ChannelCryptoType::P2mrShrincs => Some(Self::p2mr_hashcover_shrincs()),
-			ChannelCryptoType::P2mrEccP521 => Some(Self::p2mr_hashstone_ecc_p521()),
-			ChannelCryptoType::P2mrP521 => Some(Self::p2mr_hashstone_p521()),
+			ChannelCryptoType::P2mrP521Tree => Some(Self::p2mr_p521_tree()),
 			ChannelCryptoType::P2tr | ChannelCryptoType::P2wsh => None,
 		}
 	}
@@ -1415,29 +1247,7 @@ impl ChannelTypeFeatures {
 		policy: ChannelCryptoPolicy, our_init: &InitFeatures, their_init: &InitFeatures,
 		classical_fallback: ChannelTypeFeatures,
 	) -> Result<Self, PqNegotiationError> {
-		let both_hybrid =
-			Self::both_support_crypto_type(ChannelCryptoType::P2mrHybrid, our_init, their_init);
-		let both_shrincs =
-			Self::both_support_crypto_type(ChannelCryptoType::P2mrShrincs, our_init, their_init);
 		match policy {
-			ChannelCryptoPolicy::PqHybridOnly => {
-				if both_hybrid {
-					Ok(Self::p2mr_hashcover_hybrid())
-				} else {
-					Err(PqNegotiationError::PeerMissingPqHybrid)
-				}
-			},
-			ChannelCryptoPolicy::PqPreferred { allow_pure_shrincs, allow_classical_fallback } => {
-				if both_hybrid {
-					Ok(Self::p2mr_hashcover_hybrid())
-				} else if allow_pure_shrincs && both_shrincs {
-					Ok(Self::p2mr_hashcover_shrincs())
-				} else if allow_classical_fallback {
-					Ok(classical_fallback)
-				} else {
-					Err(PqNegotiationError::NoCompatiblePqTier)
-				}
-			},
 			ChannelCryptoPolicy::HashstonePreferred {
 				preferred,
 				allow_fallback_tiers,
@@ -1449,14 +1259,9 @@ impl ChannelTypeFeatures {
 					}
 				}
 				if allow_fallback_tiers {
-					const LADDER: [ChannelCryptoType; 7] = [
+					const LADDER: [ChannelCryptoType; 2] = [
 						ChannelCryptoType::P2mrHashstoneTree,
-						ChannelCryptoType::P2mrTripleBagged,
-						ChannelCryptoType::P2mrHybrid,
-						ChannelCryptoType::P2mrP521Shrincs,
-						ChannelCryptoType::P2mrShrincs,
-						ChannelCryptoType::P2mrEccP521,
-						ChannelCryptoType::P2mrP521,
+						ChannelCryptoType::P2mrP521Tree,
 					];
 					for tier in LADDER {
 						if Self::both_support_crypto_type(tier, our_init, their_init) {
@@ -1484,23 +1289,12 @@ pub enum ChannelCryptoType {
 	P2wsh,
 	/// Simple Taproot Channel (P2TR, secp256k1 MuSig2).
 	P2tr,
-	/// BIP 360 Hashcover `0xc0` double-bagged 2-of-2 (`SHRINCS + secp256k1`) + TRUC v3 P2A.
-	P2mrHybrid,
-	/// BIP 360 Hashcover `0xc0` double-bagged 2-of-2 (`MuSig2 + SHRINCS`) + TRUC v3 P2A.
-	P2mrMusig2,
-	/// BIP 360 Hashcover `0xc0` pure SHRINCS post-quantum channel + TRUC v3 P2A.
-	P2mrShrincs,
-	/// BIP 360 Hashstone `0xc0` triple-bagged (`secp256k1 + P-521 + SHRINCS`) + TRUC v3 P2A.
-	P2mrTripleBagged,
-	/// BIP 360 Hashstone `0xc0` double-bagged (`P-521 + SHRINCS`) + TRUC v3 P2A.
-	P2mrP521Shrincs,
-	/// BIP 360 Hashstone `0xc0` stateless double-bagged (`secp256k1 + P-521`) + TRUC v3 P2A.
-	P2mrEccP521,
-	/// BIP 360 Hashstone `0xc0` stateless pure P-521 Schnorr + TRUC v3 P2A.
-	P2mrP521,
-	/// BIP 360 Hashstone `0xc0` 2-leaf tree (`secp256k1 + P-521` stateless normal path +
-	/// `SHRINCS` quantum-emergency fallback leaf) + TRUC v3 P2A.
+	/// Tier 1 BIP 360 Hashstone `0xc0` 2-leaf tree (`secp256k1 + P-521` MuSig2 fast leaf +
+	/// triple-bagged `secp256k1 + P-521 + SHRINCS` quantum-emergency leaf) + TRUC v3 P2A.
 	P2mrHashstoneTree,
+	/// Tier 2 BIP 360 P-521 `0xc0` 2-leaf tree (`P-521` MuSig2 fast leaf +
+	/// `P-521 + SHRINCS` quantum-emergency leaf) + TRUC v3 P2A.
+	P2mrP521Tree,
 }
 
 impl ChannelCryptoType {
@@ -1509,79 +1303,42 @@ impl ChannelCryptoType {
 		match self {
 			ChannelCryptoType::P2wsh => "p2wsh",
 			ChannelCryptoType::P2tr => "p2tr",
-			ChannelCryptoType::P2mrHybrid => "p2mr_hybrid",
-			ChannelCryptoType::P2mrMusig2 => "p2mr_musig2",
-			ChannelCryptoType::P2mrShrincs => "p2mr_shrincs",
-			ChannelCryptoType::P2mrTripleBagged => "p2mr_triple_bagged",
-			ChannelCryptoType::P2mrP521Shrincs => "p2mr_p521_shrincs",
-			ChannelCryptoType::P2mrEccP521 => "p2mr_ecc_p521",
-			ChannelCryptoType::P2mrP521 => "p2mr_p521",
 			ChannelCryptoType::P2mrHashstoneTree => "p2mr_hashstone_tree",
+			ChannelCryptoType::P2mrP521Tree => "p2mr_p521_tree",
 		}
 	}
 
 	/// Returns true when the channel uses BIP 360 P2MR outputs.
 	pub const fn is_p2mr(&self) -> bool {
-		!matches!(self, ChannelCryptoType::P2wsh | ChannelCryptoType::P2tr)
+		matches!(self, ChannelCryptoType::P2mrHashstoneTree | ChannelCryptoType::P2mrP521Tree)
 	}
 
 	/// Returns true when the channel's funding and commitment outputs are protected by SHRINCS.
 	pub const fn is_post_quantum(&self) -> bool {
-		matches!(
-			self,
-			ChannelCryptoType::P2mrHybrid
-				| ChannelCryptoType::P2mrMusig2
-				| ChannelCryptoType::P2mrShrincs
-				| ChannelCryptoType::P2mrTripleBagged
-				| ChannelCryptoType::P2mrP521Shrincs
-				| ChannelCryptoType::P2mrHashstoneTree
-		)
+		self.is_p2mr()
 	}
 
 	/// Returns true when the channel uses Hashstone P-521 (`secp521r1`) Schnorr keys.
 	pub const fn uses_p521(&self) -> bool {
-		matches!(
-			self,
-			ChannelCryptoType::P2mrTripleBagged
-				| ChannelCryptoType::P2mrP521Shrincs
-				| ChannelCryptoType::P2mrEccP521
-				| ChannelCryptoType::P2mrP521
-				| ChannelCryptoType::P2mrHashstoneTree
-		)
+		self.is_p2mr()
 	}
 
-	/// Returns true when normal channel signing is completely stateless (no SHRINCS counter).
+	/// Returns true when the fast on-chain settlement leaf uses stateless ECC / P-521 signatures.
 	pub const fn is_stateless_normal_path(&self) -> bool {
-		matches!(
-			self,
-			ChannelCryptoType::P2wsh
-				| ChannelCryptoType::P2tr
-				| ChannelCryptoType::P2mrEccP521
-				| ChannelCryptoType::P2mrP521
-				| ChannelCryptoType::P2mrHashstoneTree
-		)
+		true
 	}
 }
 
 /// Initiator channel-open negotiation policy for post-quantum vs classical channel types.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ChannelCryptoPolicy {
-	/// Require Tier 1 Hashcover P2MR Hybrid + TRUC v3; fail instead of downgrading.
-	PqHybridOnly,
-	/// Select the highest mutually supported PQ tier, optionally allowing pure SHRINCS or
-	/// classical fallback only when explicitly enabled.
-	PqPreferred {
-		/// Allow falling back from Hybrid to Tier 2 pure SHRINCS P2MR.
-		allow_pure_shrincs: bool,
-		/// Allow falling back to classical BOLT 3 P2WSH if peer supports no PQ tier.
-		allow_classical_fallback: bool,
-	},
-	/// Prefer a specific Hashstone or Hashcover P2MR channel type, optionally stepping down
-	/// the P2MR ladder before falling back to classical only when allowed.
+	/// Prefer a specific 2-leaf P2MR channel type (`P2mrHashstoneTree` or `P2mrP521Tree`),
+	/// optionally stepping down the 2-tier P2MR ladder before falling back to classical only
+	/// when explicitly allowed.
 	HashstonePreferred {
 		/// First-choice P2MR channel type.
 		preferred: ChannelCryptoType,
-		/// Allow stepping down to any other mutually supported P2MR tier.
+		/// Allow stepping down between `P2mrHashstoneTree` and `P2mrP521Tree`.
 		allow_fallback_tiers: bool,
 		/// Allow falling back to classical BOLT 3 P2WSH if no P2MR tier is mutually supported.
 		allow_classical_fallback: bool,
@@ -1594,8 +1351,6 @@ pub enum ChannelCryptoPolicy {
 /// Error returned when channel type negotiation cannot satisfy the requested [`ChannelCryptoPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PqNegotiationError {
-	/// The counterparty (or local node) does not advertise `option_p2mr_hashcover_hybrid_truc`.
-	PeerMissingPqHybrid,
 	/// No mutually supported PQ channel tier exists and classical fallback is disabled.
 	NoCompatiblePqTier,
 }
@@ -1603,9 +1358,6 @@ pub enum PqNegotiationError {
 impl fmt::Display for PqNegotiationError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
-			PqNegotiationError::PeerMissingPqHybrid => {
-				write!(f, "peer does not support P2MR Hashcover Hybrid channels")
-			},
 			PqNegotiationError::NoCompatiblePqTier => {
 				write!(
 					f,
@@ -2104,26 +1856,29 @@ mod tests {
 
 	#[test]
 	fn test_pq_channel_feature_bits_and_negotiation() {
-		let hybrid = ChannelTypeFeatures::p2mr_hashcover_hybrid();
-		assert!(hybrid.requires_p2mr_hashcover_hybrid());
-		assert!(hybrid.requires_anchor_zero_fee_commitments());
-		assert!(hybrid.is_p2mr());
-		assert!(hybrid.is_truc());
-		assert!(!hybrid.supports_unknown_bits());
-		assert_eq!(hybrid.channel_crypto_type(), ChannelCryptoType::P2mrHybrid);
-		assert_eq!(hybrid.channel_crypto_type().as_str(), "p2mr_hybrid");
-		assert!(hybrid.channel_crypto_type().is_post_quantum());
+		let tree = ChannelTypeFeatures::p2mr_hashstone_tree();
+		assert!(tree.requires_p2mr_hashstone_tree());
+		assert!(tree.requires_anchor_zero_fee_commitments());
+		assert!(tree.is_p2mr());
+		assert!(tree.is_truc());
+		assert!(!tree.supports_unknown_bits());
+		assert_eq!(tree.channel_crypto_type(), ChannelCryptoType::P2mrHashstoneTree);
+		assert_eq!(tree.channel_crypto_type().as_str(), "p2mr_hashstone_tree");
+		assert!(tree.channel_crypto_type().is_post_quantum());
+		assert!(tree.channel_crypto_type().uses_p521());
+		assert!(tree.channel_crypto_type().is_stateless_normal_path());
 
-		let shrincs = ChannelTypeFeatures::p2mr_hashcover_shrincs();
-		assert!(shrincs.requires_p2mr_hashcover_shrincs());
-		assert!(shrincs.is_p2mr());
-		assert!(shrincs.is_truc());
-		assert_eq!(shrincs.channel_crypto_type(), ChannelCryptoType::P2mrShrincs);
-		assert_eq!(shrincs.channel_crypto_type().as_str(), "p2mr_shrincs");
-
-		let musig2 = ChannelTypeFeatures::p2mr_hashcover_musig2();
-		assert!(musig2.requires_p2mr_hashcover_musig2());
-		assert_eq!(musig2.channel_crypto_type(), ChannelCryptoType::P2mrMusig2);
+		let p521_tree = ChannelTypeFeatures::p2mr_p521_tree();
+		assert!(p521_tree.requires_p2mr_p521_tree());
+		assert!(p521_tree.requires_anchor_zero_fee_commitments());
+		assert!(p521_tree.is_p2mr());
+		assert!(p521_tree.is_truc());
+		assert!(!p521_tree.supports_unknown_bits());
+		assert_eq!(p521_tree.channel_crypto_type(), ChannelCryptoType::P2mrP521Tree);
+		assert_eq!(p521_tree.channel_crypto_type().as_str(), "p2mr_p521_tree");
+		assert!(p521_tree.channel_crypto_type().is_post_quantum());
+		assert!(p521_tree.channel_crypto_type().uses_p521());
+		assert!(p521_tree.channel_crypto_type().is_stateless_normal_path());
 
 		let classical = ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies();
 		assert!(!classical.is_p2mr());
@@ -2132,63 +1887,69 @@ mod tests {
 		assert!(!classical.channel_crypto_type().is_post_quantum());
 
 		let mut our_init = InitFeatures::empty();
-		our_init.set_p2mr_hashcover_hybrid_optional();
-		our_init.set_p2mr_hashcover_shrincs_optional();
+		our_init.set_p2mr_hashstone_tree_optional();
+		our_init.set_p2mr_p521_tree_optional();
 
-		let mut peer_hybrid = InitFeatures::empty();
-		peer_hybrid.set_p2mr_hashcover_hybrid_optional();
+		let mut peer_both = InitFeatures::empty();
+		peer_both.set_p2mr_hashstone_tree_optional();
+		peer_both.set_p2mr_p521_tree_optional();
 
-		let mut peer_shrincs = InitFeatures::empty();
-		peer_shrincs.set_p2mr_hashcover_shrincs_optional();
+		let mut peer_p521_only = InitFeatures::empty();
+		peer_p521_only.set_p2mr_p521_tree_optional();
 
 		let peer_classical = InitFeatures::empty();
 
-		// PqHybridOnly succeeds with hybrid peer and never downgrades.
+		// Tier 1 preferred: selects HashstoneTree when both peers support it.
 		assert_eq!(
 			ChannelTypeFeatures::negotiate_for_policy(
-				ChannelCryptoPolicy::PqHybridOnly,
-				&our_init,
-				&peer_hybrid,
-				classical.clone(),
-			),
-			Ok(hybrid.clone())
-		);
-		assert_eq!(
-			ChannelTypeFeatures::negotiate_for_policy(
-				ChannelCryptoPolicy::PqHybridOnly,
-				&our_init,
-				&peer_shrincs,
-				classical.clone(),
-			),
-			Err(PqNegotiationError::PeerMissingPqHybrid)
-		);
-		assert_eq!(
-			ChannelTypeFeatures::negotiate_for_policy(
-				ChannelCryptoPolicy::PqHybridOnly,
-				&our_init,
-				&peer_classical,
-				classical.clone(),
-			),
-			Err(PqNegotiationError::PeerMissingPqHybrid)
-		);
-
-		// PqPreferred selects Tier 1 -> Tier 2 -> Classical only when allowed.
-		assert_eq!(
-			ChannelTypeFeatures::negotiate_for_policy(
-				ChannelCryptoPolicy::PqPreferred {
-					allow_pure_shrincs: true,
+				ChannelCryptoPolicy::HashstonePreferred {
+					preferred: ChannelCryptoType::P2mrHashstoneTree,
+					allow_fallback_tiers: true,
 					allow_classical_fallback: false,
 				},
 				&our_init,
-				&peer_shrincs,
+				&peer_both,
 				classical.clone(),
 			),
-			Ok(shrincs.clone())
+			Ok(tree.clone())
 		);
+
+		// Tier 1 preferred with fallback enabled steps down to Tier 2 (P2mrP521Tree).
 		assert_eq!(
 			ChannelTypeFeatures::negotiate_for_policy(
-				ChannelCryptoPolicy::PqPreferred {
-					allow_pure_shrincs: true,
+				ChannelCryptoPolicy::HashstonePreferred {
+					preferred: ChannelCryptoType::P2mrHashstoneTree,
+					allow_fallback_tiers: true,
+					allow_classical_fallback: false,
+				},
+				&our_init,
+				&peer_p521_only,
+				classical.clone(),
+			),
+			Ok(p521_tree.clone())
+		);
+
+		// Strict Tier 1 rejects Tier-2-only peer instead of downgrading.
+		assert_eq!(
+			ChannelTypeFeatures::negotiate_for_policy(
+				ChannelCryptoPolicy::HashstonePreferred {
+					preferred: ChannelCryptoType::P2mrHashstoneTree,
+					allow_fallback_tiers: false,
+					allow_classical_fallback: false,
+				},
+				&our_init,
+				&peer_p521_only,
+				classical.clone(),
+			),
+			Err(PqNegotiationError::NoCompatiblePqTier)
+		);
+
+		// Never downgrades to classical unless explicitly allowed.
+		assert_eq!(
+			ChannelTypeFeatures::negotiate_for_policy(
+				ChannelCryptoPolicy::HashstonePreferred {
+					preferred: ChannelCryptoType::P2mrHashstoneTree,
+					allow_fallback_tiers: true,
 					allow_classical_fallback: false,
 				},
 				&our_init,
@@ -2199,8 +1960,9 @@ mod tests {
 		);
 		assert_eq!(
 			ChannelTypeFeatures::negotiate_for_policy(
-				ChannelCryptoPolicy::PqPreferred {
-					allow_pure_shrincs: false,
+				ChannelCryptoPolicy::HashstonePreferred {
+					preferred: ChannelCryptoType::P2mrHashstoneTree,
+					allow_fallback_tiers: true,
 					allow_classical_fallback: true,
 				},
 				&our_init,
@@ -2213,105 +1975,10 @@ mod tests {
 			ChannelTypeFeatures::negotiate_for_policy(
 				ChannelCryptoPolicy::ClassicalOnly,
 				&our_init,
-				&peer_hybrid,
+				&peer_both,
 				classical.clone(),
 			),
-			Ok(classical.clone())
-		);
-
-		// Hashstone P-521 + triple-bagged channel types and ladder negotiation.
-		let triple = ChannelTypeFeatures::p2mr_hashstone_triple();
-		assert_eq!(triple.channel_crypto_type(), ChannelCryptoType::P2mrTripleBagged);
-		assert_eq!(triple.channel_crypto_type().as_str(), "p2mr_triple_bagged");
-		assert!(triple.channel_crypto_type().is_post_quantum());
-		assert!(triple.channel_crypto_type().uses_p521());
-		assert!(!triple.channel_crypto_type().is_stateless_normal_path());
-		assert!(triple.is_p2mr());
-		assert!(triple.is_truc());
-
-		let p521_shrincs = ChannelTypeFeatures::p2mr_hashstone_p521_shrincs();
-		assert_eq!(p521_shrincs.channel_crypto_type(), ChannelCryptoType::P2mrP521Shrincs);
-		assert_eq!(p521_shrincs.channel_crypto_type().as_str(), "p2mr_p521_shrincs");
-		assert!(p521_shrincs.channel_crypto_type().is_post_quantum());
-		assert!(p521_shrincs.channel_crypto_type().uses_p521());
-
-		let ecc_p521 = ChannelTypeFeatures::p2mr_hashstone_ecc_p521();
-		assert_eq!(ecc_p521.channel_crypto_type(), ChannelCryptoType::P2mrEccP521);
-		assert_eq!(ecc_p521.channel_crypto_type().as_str(), "p2mr_ecc_p521");
-		assert!(!ecc_p521.channel_crypto_type().is_post_quantum());
-		assert!(ecc_p521.channel_crypto_type().uses_p521());
-		assert!(ecc_p521.channel_crypto_type().is_stateless_normal_path());
-
-		let pure_p521 = ChannelTypeFeatures::p2mr_hashstone_p521();
-		assert_eq!(pure_p521.channel_crypto_type(), ChannelCryptoType::P2mrP521);
-		assert_eq!(pure_p521.channel_crypto_type().as_str(), "p2mr_p521");
-		assert!(pure_p521.channel_crypto_type().is_stateless_normal_path());
-
-		let tree = ChannelTypeFeatures::p2mr_hashstone_tree();
-		assert_eq!(tree.channel_crypto_type(), ChannelCryptoType::P2mrHashstoneTree);
-		assert_eq!(tree.channel_crypto_type().as_str(), "p2mr_hashstone_tree");
-		assert!(tree.channel_crypto_type().is_post_quantum());
-		assert!(tree.channel_crypto_type().uses_p521());
-		assert!(tree.channel_crypto_type().is_stateless_normal_path());
-
-		let mut full_hashstone = our_init.clone();
-		full_hashstone.set_p2mr_hashstone_triple_optional();
-		full_hashstone.set_p2mr_hashstone_p521_shrincs_optional();
-		full_hashstone.set_p2mr_hashstone_ecc_p521_optional();
-		full_hashstone.set_p2mr_hashstone_p521_optional();
-		full_hashstone.set_p2mr_hashstone_tree_optional();
-
-		assert_eq!(
-			ChannelTypeFeatures::negotiate_for_policy(
-				ChannelCryptoPolicy::HashstonePreferred {
-					preferred: ChannelCryptoType::P2mrHashstoneTree,
-					allow_fallback_tiers: true,
-					allow_classical_fallback: false,
-				},
-				&full_hashstone,
-				&full_hashstone,
-				classical.clone(),
-			),
-			Ok(tree.clone())
-		);
-		assert_eq!(
-			ChannelTypeFeatures::negotiate_for_policy(
-				ChannelCryptoPolicy::HashstonePreferred {
-					preferred: ChannelCryptoType::P2mrHashstoneTree,
-					allow_fallback_tiers: true,
-					allow_classical_fallback: false,
-				},
-				&full_hashstone,
-				&peer_hybrid,
-				classical.clone(),
-			),
-			Ok(hybrid.clone())
-		);
-		assert_eq!(
-			ChannelTypeFeatures::negotiate_for_policy(
-				ChannelCryptoPolicy::HashstonePreferred {
-					preferred: ChannelCryptoType::P2mrTripleBagged,
-					allow_fallback_tiers: true,
-					allow_classical_fallback: false,
-				},
-				&full_hashstone,
-				&full_hashstone,
-				classical.clone(),
-			),
-			Ok(triple)
-		);
-		assert_eq!(
-			ChannelTypeFeatures::negotiate_for_policy(
-				ChannelCryptoPolicy::HashstonePreferred {
-					preferred: ChannelCryptoType::P2mrTripleBagged,
-					allow_fallback_tiers: true,
-					allow_classical_fallback: false,
-				},
-				&full_hashstone,
-				&peer_hybrid,
-				classical,
-			),
-			Ok(hybrid)
+			Ok(classical)
 		);
 	}
 }

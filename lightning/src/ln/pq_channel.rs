@@ -25,6 +25,7 @@ use crate::ln::chan_utils_p2mr::{
 	build_closing_transaction, build_funding_tree, build_p2mr_claim_transaction,
 	build_truc_commitment_transaction, build_truc_htlc_transaction, build_witness_1of1,
 	build_witness_2of2, build_witness_funding_musig2_fast, build_witness_funding_musig2_triple,
+	build_witness_funding_p521_musig2_fast, build_witness_funding_p521_musig2_hybrid,
 	p2mr_sighash_p521, p2mr_sighash_secp, p2mr_sighash_shrincs, pq_commitment_obscure_factor,
 	revocation_hash_from_secret, BuiltPqCommitmentTransaction, P2mrLeaf, P521PublicKey,
 	PqChannelMode, PqCommitmentOutputKind, PqCommitmentParams, PqFundingTree, PqSignature,
@@ -33,14 +34,15 @@ use crate::ln::chan_utils_p2mr::{
 use crate::ln::msgs::{DecodeError, Init, LightningError};
 use crate::ln::peer_handler::CustomMessageHandler;
 use crate::ln::pq_musig2::{
-	combine_dual_ecc_musig2_partials, verify_dual_ecc_musig2_partial, DualLeafMusig2Nonces,
-	DualLeafMusig2PartialSigs,
+	combine_dual_ecc_musig2_partials, combine_p521_musig2_partials,
+	verify_dual_ecc_musig2_partial, verify_p521_musig2_partial, DualEccMusig2PartialSig,
+	DualEccMusig2PubNonce, DualLeafMusig2Nonces, DualLeafMusig2PartialSigs,
 };
 use crate::ln::types::ChannelId;
 use crate::ln::wire::{CustomMessageReader, Type as WireType};
 use crate::sign::pq::{
-	verify_pq_signature, verify_shrincs_signature, PqChannelPublicKeys, PqChannelSigner,
-	PqFundingLeafKind, PqRole, MAX_FUNDING_SHRINCS_DEPTH,
+	verify_pq_signature, verify_shrincs_signature, PqChannelPublicKeys, PqChannelSigner, PqRole,
+	MAX_FUNDING_SHRINCS_DEPTH,
 };
 use crate::sync::Mutex;
 use crate::types::features::{
@@ -1250,7 +1252,6 @@ struct PendingPqSplice {
 	local_new_shrincs: ShrincsPublicKey,
 	remote_new_keys: Option<(XOnlyPublicKey, P521PublicKey, ShrincsPublicKey, u8)>,
 	new_funding_tree: Option<PqFundingTree>,
-	local_splice_sig: Option<(OutPoint, PqSignature)>,
 	local_splice_nonce: Option<(u64, DualLeafMusig2Nonces)>,
 	remote_splice_nonces: Option<DualLeafMusig2Nonces>,
 	local_splice_musig2: Option<(OutPoint, DualLeafMusig2PartialSigs, Vec<u8>)>,
@@ -1479,15 +1480,11 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.per_commitment_htlc_shrincs_pubkey(0, true)
 			.map_err(|_| PqChannelError::SignerError)?;
 		let mut local_commit_nonces = new_hash_map();
-		let first_nonces = if mode == PqChannelMode::HashstoneTree {
-			let (handle, pub_nonces) = signer
-				.create_funding_musig2_nonces(&open.pubkeys.funding_secp, &open.pubkeys.funding_p521)
-				.map_err(|_| PqChannelError::SignerError)?;
-			local_commit_nonces.insert(0, (handle, pub_nonces));
-			Some(pub_nonces)
-		} else {
-			None
-		};
+		let (handle, pub_nonces) = signer
+			.create_funding_musig2_nonces(&open.pubkeys.funding_secp, &open.pubkeys.funding_p521)
+			.map_err(|_| PqChannelError::SignerError)?;
+		local_commit_nonces.insert(0, (handle, pub_nonces));
+		let first_nonces = Some(pub_nonces);
 		let accept = PqAcceptChannelMsg {
 			channel_id: open.channel_id,
 			channel_type: open.channel_type.clone(),
@@ -1634,11 +1631,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.signer
 			.per_commitment_htlc_shrincs_pubkey(next_commit, true)
 			.map_err(|_| PqChannelError::SignerError)?;
-		let my_next_nonces = if self.mode == PqChannelMode::HashstoneTree {
-			Some(self.ensure_local_commit_nonces(next_commit)?)
-		} else {
-			None
-		};
+		let my_next_nonces = Some(self.ensure_local_commit_nonces(next_commit)?);
 		Ok(PqChannelReestablishMsg {
 			channel_id: self.channel_id,
 			next_commitment_number: next_commit,
@@ -1723,12 +1716,10 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		self.remote_pubkeys = Some(accept.pubkeys.clone());
 		self.remote_revocation_hashes.insert(0, accept.first_revocation_hash);
 		self.remote_htlc_shrincs_pubkeys.insert(0, accept.first_htlc_shrincs_pubkey);
-		if self.mode == PqChannelMode::HashstoneTree {
-			let nonces = accept
-				.first_nonces
-				.ok_or(PqChannelError::InvalidState("missing first_nonces for HashstoneTree"))?;
-			self.remote_commit_nonces.insert(0, nonces);
-		}
+		let nonces = accept
+			.first_nonces
+			.ok_or(PqChannelError::InvalidState("missing first_nonces for 2-leaf PQ channel"))?;
+		self.remote_commit_nonces.insert(0, nonces);
 		self.phase = PqChannelPhase::AwaitingFunding;
 		self.funding_tree()
 	}
@@ -1808,6 +1799,102 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		Ok((new_funding_sat, new_opener_msat, new_accepter_msat))
 	}
 
+	fn verify_funding_musig2_partial(
+		&self, local_nonce: &DualEccMusig2PubNonce, remote_nonce: &DualEccMusig2PubNonce,
+		sh_secp: &[u8; 32], sh_p521: &[u8; 32], remote_partial: &DualEccMusig2PartialSig,
+	) -> Result<(), PqChannelError> {
+		let local = self.signer.pubkeys();
+		let remote = self
+			.remote_pubkeys
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+		match self.mode {
+			PqChannelMode::HashstoneTree => verify_dual_ecc_musig2_partial(
+				&local.funding_secp,
+				&remote.funding_secp,
+				&local.funding_p521,
+				&remote.funding_p521,
+				local_nonce,
+				remote_nonce,
+				sh_secp,
+				sh_p521,
+				remote_partial,
+			)
+			.map_err(|_| PqChannelError::InvalidSignature("bad dual-ECC MuSig2 partial")),
+			PqChannelMode::P521Tree => verify_p521_musig2_partial(
+				&local.funding_p521,
+				&remote.funding_p521,
+				&local_nonce.p521,
+				&remote_nonce.p521,
+				sh_p521,
+				&remote_partial.p521,
+			)
+			.map_err(|_| PqChannelError::InvalidSignature("bad P-521 MuSig2 partial")),
+		}
+	}
+
+	fn combine_funding_musig2_partials(
+		&self, local_nonce: &DualEccMusig2PubNonce, remote_nonce: &DualEccMusig2PubNonce,
+		sh_secp: &[u8; 32], sh_p521: &[u8; 32], local_partial: &DualEccMusig2PartialSig,
+		remote_partial: &DualEccMusig2PartialSig,
+	) -> Result<([u8; 64], Vec<u8>), PqChannelError> {
+		let local = self.signer.pubkeys();
+		let remote = self
+			.remote_pubkeys
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+		match self.mode {
+			PqChannelMode::HashstoneTree => combine_dual_ecc_musig2_partials(
+				&local.funding_secp,
+				&remote.funding_secp,
+				&local.funding_p521,
+				&remote.funding_p521,
+				local_nonce,
+				remote_nonce,
+				sh_secp,
+				sh_p521,
+				local_partial,
+				remote_partial,
+			)
+			.map_err(|_| PqChannelError::InvalidSignature("failed to combine dual-ECC MuSig2")),
+			PqChannelMode::P521Tree => {
+				let p521_sig = combine_p521_musig2_partials(
+					&local.funding_p521,
+					&remote.funding_p521,
+					&local_nonce.p521,
+					&remote_nonce.p521,
+					sh_p521,
+					&local_partial.p521,
+					&remote_partial.p521,
+				)
+				.map_err(|_| PqChannelError::InvalidSignature("failed to combine P-521 MuSig2"))?;
+				Ok(([0u8; 64], p521_sig))
+			},
+		}
+	}
+
+	fn build_funding_fast_witness(
+		&self, leaf: &P2mrLeaf, secp_sig: &[u8; 64], p521_sig: &[u8],
+	) -> Witness {
+		match self.mode {
+			PqChannelMode::HashstoneTree => build_witness_funding_musig2_fast(leaf, secp_sig, p521_sig),
+			PqChannelMode::P521Tree => build_witness_funding_p521_musig2_fast(leaf, p521_sig),
+		}
+	}
+
+	fn build_funding_emergency_witness(
+		&self, leaf: &P2mrLeaf, secp_sig: &[u8; 64], p521_sig: &[u8], s1: &[u8], s2: &[u8],
+	) -> Witness {
+		match self.mode {
+			PqChannelMode::HashstoneTree => {
+				build_witness_funding_musig2_triple(leaf, secp_sig, p521_sig, s1, s2)
+			},
+			PqChannelMode::P521Tree => {
+				build_witness_funding_p521_musig2_hybrid(leaf, p521_sig, s1, s2)
+			},
+		}
+	}
+
 	/// Initiates a Milestone M5 PQ splice (0-sat pure key rotation, splice-in, or splice-out)
 	/// targeting `funding_gen + 1` without mutating the active funding keypair until lock.
 	pub fn initiate_pq_splice(
@@ -1830,19 +1917,16 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.signer
 			.preview_funding_pubkeys(new_funding_gen)
 			.map_err(|_| PqChannelError::SignerError)?;
-		let (local_splice_nonce, splice_nonces) = if self.mode == PqChannelMode::HashstoneTree {
-			let remote = self
-				.remote_pubkeys
-				.as_ref()
-				.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
-			let (handle, pub_nonces) = self
-				.signer
-				.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
-				.map_err(|_| PqChannelError::SignerError)?;
-			(Some((handle, pub_nonces)), Some(pub_nonces))
-		} else {
-			(None, None)
-		};
+		let remote = self
+			.remote_pubkeys
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+		let (handle, pub_nonces) = self
+			.signer
+			.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let local_splice_nonce = Some((handle, pub_nonces));
+		let splice_nonces = Some(pub_nonces);
 		let new_funding_shrincs_depth = self.signer.pubkeys().funding_shrincs_depth;
 		self.pending_splice = Some(PendingPqSplice {
 			new_funding_gen,
@@ -1854,7 +1938,6 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			local_new_shrincs,
 			remote_new_keys: None,
 			new_funding_tree: None,
-			local_splice_sig: None,
 			local_splice_nonce,
 			remote_splice_nonces: None,
 			local_splice_musig2: None,
@@ -1900,23 +1983,19 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.signer
 			.preview_funding_pubkeys(expected_gen)
 			.map_err(|_| PqChannelError::SignerError)?;
+		let remote_n = msg
+			.splice_nonces
+			.ok_or(PqChannelError::InvalidState("missing splice_nonces"))?;
+		let remote = self
+			.remote_pubkeys
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+		let (handle, pub_nonces) = self
+			.signer
+			.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
+			.map_err(|_| PqChannelError::SignerError)?;
 		let (local_splice_nonce, splice_nonces, remote_splice_nonces) =
-			if self.mode == PqChannelMode::HashstoneTree {
-				let remote_n = msg
-					.splice_nonces
-					.ok_or(PqChannelError::InvalidState("missing splice_nonces"))?;
-				let remote = self
-					.remote_pubkeys
-					.as_ref()
-					.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
-				let (handle, pub_nonces) = self
-					.signer
-					.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
-					.map_err(|_| PqChannelError::SignerError)?;
-				(Some((handle, pub_nonces)), Some(pub_nonces), Some(remote_n))
-			} else {
-				(None, None, None)
-			};
+			(Some((handle, pub_nonces)), Some(pub_nonces), Some(remote_n));
 		let new_funding_tree = build_funding_tree(
 			self.mode,
 			&local_new_shrincs,
@@ -1942,7 +2021,6 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 				msg.new_funding_shrincs_depth,
 			)),
 			new_funding_tree: Some(new_funding_tree),
-			local_splice_sig: None,
 			local_splice_nonce,
 			remote_splice_nonces,
 			local_splice_musig2: None,
@@ -1976,12 +2054,10 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		if msg.new_funding_gen != pending.new_funding_gen {
 			return Err(PqChannelError::InvalidState("splice_ack funding_gen mismatch"));
 		}
-		if self.mode == PqChannelMode::HashstoneTree {
-			let remote_n = msg
-				.splice_nonces
-				.ok_or(PqChannelError::InvalidState("missing splice_ack nonces"))?;
-			pending.remote_splice_nonces = Some(remote_n);
-		}
+		let remote_n = msg
+			.splice_nonces
+			.ok_or(PqChannelError::InvalidState("missing splice_ack nonces"))?;
+		pending.remote_splice_nonces = Some(remote_n);
 		let new_funding_tree = build_funding_tree(
 			self.mode,
 			&pending.local_new_shrincs,
@@ -2043,104 +2119,64 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		spent.push(self.funding_txout()?);
 		spent.extend_from_slice(spent_extra_outputs);
 
-		if self.mode == PqChannelMode::HashstoneTree {
-			let cached = self
-				.pending_splice
-				.as_ref()
-				.and_then(|p| p.local_splice_musig2.as_ref())
-				.and_then(|(op, partials, emerg_s)| {
-					if *op == new_funding_outpoint {
-						Some((*partials, emerg_s.clone()))
-					} else {
-						None
-					}
-				});
-			let (partials, emergency_shrincs_sig) = match cached {
-				Some(c) => c,
-				None => {
-					let (local_handle, remote_nonces) = {
-						let pending = self.pending_splice.as_ref().unwrap();
-						let (h, _) = pending
-							.local_splice_nonce
-							.ok_or(PqChannelError::InvalidState("missing local splice nonces"))?;
-						let rn = pending
-							.remote_splice_nonces
-							.ok_or(PqChannelError::InvalidState("missing remote splice nonces"))?;
-						(h, rn)
-					};
-					let emergency_leaf = old_tree
-						.emergency_leaf
-						.as_ref()
-						.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
-					let (fast_secp, fast_p521, _) =
-						Self::sighashes_for_leaf(&tx, &spent, &old_tree.pqc_leaf)?;
-					let (emerg_secp, emerg_p521, emerg_shrincs) =
-						Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
-					let remote = self
-						.remote_pubkeys
-						.as_ref()
-						.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
-					let partials = self
-						.signer
-						.sign_funding_musig2_partials(
-							local_handle,
-							&remote.funding_secp,
-							&remote.funding_p521,
-							&remote_nonces,
-							&fast_secp,
-							&fast_p521,
-							&emerg_secp,
-							&emerg_p521,
-						)
-						.map_err(|_| PqChannelError::SignerError)?;
-					let emerg_s = self
-						.signer
-						.sign_force_close_funding_shrincs(&emerg_shrincs, false)
-						.map_err(|_| PqChannelError::SignerError)?;
-					if let Some(pending) = self.pending_splice.as_mut() {
-						pending.local_splice_musig2 =
-							Some((new_funding_outpoint, partials, emerg_s.clone()));
-					}
-					(partials, emerg_s)
-				},
-			};
-			return Ok((
-				tx,
-				PqSpliceLockedMsg {
-					channel_id: self.channel_id,
-					new_funding_gen,
-					new_funding_outpoint,
-					splice_tx_signature: Vec::new(),
-					musig2_partials: Some(partials),
-					emergency_shrincs_sig,
-				},
-			));
-		}
-
-		let cached_sig = self
+		let cached = self
 			.pending_splice
 			.as_ref()
-			.and_then(|p| p.local_splice_sig.as_ref())
-			.and_then(|(op, sig)| if *op == new_funding_outpoint { Some(sig.clone()) } else { None });
-		let sig = match cached_sig {
-			Some(sig) => sig,
+			.and_then(|p| p.local_splice_musig2.as_ref())
+			.and_then(|(op, partials, emerg_s)| {
+				if *op == new_funding_outpoint {
+					Some((*partials, emerg_s.clone()))
+				} else {
+					None
+				}
+			});
+		let (partials, emergency_shrincs_sig) = match cached {
+			Some(c) => c,
 			None => {
-				let (sh_secp, sh_p521, sh_shrincs) =
+				let (local_handle, remote_nonces) = {
+					let pending = self.pending_splice.as_ref().unwrap();
+					let (h, _) = pending
+						.local_splice_nonce
+						.ok_or(PqChannelError::InvalidState("missing local splice nonces"))?;
+					let rn = pending
+						.remote_splice_nonces
+						.ok_or(PqChannelError::InvalidState("missing remote splice nonces"))?;
+					(h, rn)
+				};
+				let emergency_leaf = old_tree
+					.emergency_leaf
+					.as_ref()
+					.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+				let (fast_secp, fast_p521, _) =
 					Self::sighashes_for_leaf(&tx, &spent, &old_tree.pqc_leaf)?;
-				let sig = self
+				let (emerg_secp, emerg_p521, emerg_shrincs) =
+					Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
+				let remote = self
+					.remote_pubkeys
+					.as_ref()
+					.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+				let partials = self
 					.signer
-					.sign_funding_p2mr_input(
-						PqFundingLeafKind::ForceClose,
-						&sh_secp,
-						&sh_p521,
-						&sh_shrincs,
-						false,
+					.sign_funding_musig2_partials(
+						local_handle,
+						&remote.funding_secp,
+						&remote.funding_p521,
+						&remote_nonces,
+						&fast_secp,
+						&fast_p521,
+						&emerg_secp,
+						&emerg_p521,
 					)
 					.map_err(|_| PqChannelError::SignerError)?;
+				let emerg_s = self
+					.signer
+					.sign_force_close_funding_shrincs(&emerg_shrincs, false)
+					.map_err(|_| PqChannelError::SignerError)?;
 				if let Some(pending) = self.pending_splice.as_mut() {
-					pending.local_splice_sig = Some((new_funding_outpoint, sig.clone()));
+					pending.local_splice_musig2 =
+						Some((new_funding_outpoint, partials, emerg_s.clone()));
 				}
-				sig
+				(partials, emerg_s)
 			},
 		};
 		Ok((
@@ -2149,9 +2185,9 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 				channel_id: self.channel_id,
 				new_funding_gen,
 				new_funding_outpoint,
-				splice_tx_signature: sig.to_wire_bytes(),
-				musig2_partials: None,
-				emergency_shrincs_sig: Vec::new(),
+				splice_tx_signature: Vec::new(),
+				musig2_partials: Some(partials),
+				emergency_shrincs_sig,
 			},
 		))
 	}
@@ -2207,7 +2243,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		let mut spent = Vec::with_capacity(1 + spent_extra_outputs.len());
 		spent.push(self.funding_txout()?);
 		spent.extend_from_slice(spent_extra_outputs);
-		let (sh_secp, sh_p521, sh_shrincs) =
+		let (sh_secp, sh_p521, _) =
 			Self::sighashes_for_leaf(&tx, &spent, &old_tree.pqc_leaf)?;
 
 		let remote_old_keys = self
@@ -2215,106 +2251,53 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.as_ref()
 			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
 
-		if self.mode == PqChannelMode::HashstoneTree {
-			let remote_partials = remote_locked
-				.musig2_partials
-				.ok_or(PqChannelError::InvalidSignature("missing splice MuSig2 partials"))?;
-			let (_, local_pub_nonces) = pending
-				.local_splice_nonce
-				.ok_or(PqChannelError::InvalidState("missing local splice nonces"))?;
-			let remote_pub_nonces = pending
-				.remote_splice_nonces
-				.ok_or(PqChannelError::InvalidState("missing remote splice nonces"))?;
-			let local_keys = self.signer.pubkeys();
-			verify_dual_ecc_musig2_partial(
-				&local_keys.funding_secp,
-				&remote_old_keys.funding_secp,
-				&local_keys.funding_p521,
-				&remote_old_keys.funding_p521,
-				&local_pub_nonces.fast,
-				&remote_pub_nonces.fast,
-				&sh_secp,
-				&sh_p521,
-				&remote_partials.fast,
-			)
-			.map_err(|_| PqChannelError::InvalidSignature("bad splice fast MuSig2 partial"))?;
-			let local_partials = match pending.local_splice_musig2.as_ref() {
-				Some((op, p, _)) if *op == expected_new_outpoint => *p,
-				_ => {
-					let (h, _) = pending.local_splice_nonce.unwrap();
-					let emergency_leaf = old_tree.emergency_leaf.as_ref().unwrap();
-					let (emerg_secp, emerg_p521, _) =
-						Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
-					self.signer
-						.sign_funding_musig2_partials(
-							h,
-							&remote_old_keys.funding_secp,
-							&remote_old_keys.funding_p521,
-							&remote_pub_nonces,
-							&sh_secp,
-							&sh_p521,
-							&emerg_secp,
-							&emerg_p521,
-						)
-						.map_err(|_| PqChannelError::SignerError)?
-				},
-			};
-			let (agg_secp, agg_p521) = combine_dual_ecc_musig2_partials(
-				&local_keys.funding_secp,
-				&remote_old_keys.funding_secp,
-				&local_keys.funding_p521,
-				&remote_old_keys.funding_p521,
-				&local_pub_nonces.fast,
-				&remote_pub_nonces.fast,
-				&sh_secp,
-				&sh_p521,
-				&local_partials.fast,
-				&remote_partials.fast,
-			)
-			.map_err(|_| PqChannelError::InvalidSignature("failed to combine splice MuSig2"))?;
-			tx.input[0].witness =
-				build_witness_funding_musig2_fast(&old_tree.pqc_leaf, &agg_secp, &agg_p521);
-		} else {
-			let remote_sig =
-				PqSignature::from_wire_bytes(self.mode, &remote_locked.splice_tx_signature, false)
-					.map_err(|_| PqChannelError::InvalidSignature("malformed splice tx signature"))?;
-			if !verify_pq_signature(
-				self.mode,
-				&remote_old_keys.funding_secp,
-				&remote_old_keys.funding_p521,
-				&remote_old_keys.funding_shrincs,
-				&sh_secp,
-				&sh_p521,
-				&sh_shrincs,
-				&remote_sig,
-			) {
-				return Err(PqChannelError::InvalidSignature(
-					"splice tx signature verification failed",
-				));
-			}
-
-			let local_sig = match pending.local_splice_sig.as_ref() {
-				Some((op, sig)) if *op == expected_new_outpoint => sig.clone(),
-				_ => self
-					.signer
-					.sign_funding_p2mr_input(
-						PqFundingLeafKind::ForceClose,
+		let remote_partials = remote_locked
+			.musig2_partials
+			.ok_or(PqChannelError::InvalidSignature("missing splice MuSig2 partials"))?;
+		let (_, local_pub_nonces) = pending
+			.local_splice_nonce
+			.ok_or(PqChannelError::InvalidState("missing local splice nonces"))?;
+		let remote_pub_nonces = pending
+			.remote_splice_nonces
+			.ok_or(PqChannelError::InvalidState("missing remote splice nonces"))?;
+		self.verify_funding_musig2_partial(
+			&local_pub_nonces.fast,
+			&remote_pub_nonces.fast,
+			&sh_secp,
+			&sh_p521,
+			&remote_partials.fast,
+		)?;
+		let local_partials = match pending.local_splice_musig2.as_ref() {
+			Some((op, p, _)) if *op == expected_new_outpoint => *p,
+			_ => {
+				let (h, _) = pending.local_splice_nonce.unwrap();
+				let emergency_leaf = old_tree.emergency_leaf.as_ref().unwrap();
+				let (emerg_secp, emerg_p521, _) =
+					Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
+				self.signer
+					.sign_funding_musig2_partials(
+						h,
+						&remote_old_keys.funding_secp,
+						&remote_old_keys.funding_p521,
+						&remote_pub_nonces,
 						&sh_secp,
 						&sh_p521,
-						&sh_shrincs,
-						false,
+						&emerg_secp,
+						&emerg_p521,
 					)
-					.map_err(|_| PqChannelError::SignerError)?,
-			};
-			let (sig_first, sig_second) = if old_tree.local_first {
-				(&local_sig, &remote_sig)
-			} else {
-				(&remote_sig, &local_sig)
-			};
-			tx.input[0].witness =
-				build_witness_2of2(&old_tree.pqc_leaf, sig_first, sig_second, &[])
-					.map_err(PqChannelError::InvalidState)?;
-		}
+					.map_err(|_| PqChannelError::SignerError)?
+			},
+		};
+		let (agg_secp, agg_p521) = self.combine_funding_musig2_partials(
+			&local_pub_nonces.fast,
+			&remote_pub_nonces.fast,
+			&sh_secp,
+			&sh_p521,
+			&local_partials.fast,
+			&remote_partials.fast,
+		)?;
+		tx.input[0].witness =
+			self.build_funding_fast_witness(&old_tree.pqc_leaf, &agg_secp, &agg_p521);
 
 		let (_, new_opener_msat, new_accepter_msat) =
 			self.compute_splice_balances(pending.relative_satoshis, pending.initiator_is_local)?;
@@ -2464,193 +2447,135 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 	> {
 		let funding_tree = self.funding_tree()?;
 		let spent = [self.funding_txout()?];
-		let (fast_secp, fast_p521, fast_shrincs) =
+		let (fast_secp, fast_p521, _) =
 			Self::sighashes_for_leaf(tx, &spent, &funding_tree.pqc_leaf)?;
-
-		if self.mode == PqChannelMode::HashstoneTree {
-			let emergency_leaf = funding_tree
-				.emergency_leaf
-				.as_ref()
-				.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
-			let (emerg_secp, emerg_p521, emerg_shrincs) =
-				Self::sighashes_for_leaf(tx, &spent, emergency_leaf)?;
-			let remote = self
-				.remote_pubkeys
-				.as_ref()
-				.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
-			let remote_nonces = *self
-				.remote_commit_nonces
-				.get(&commitment_number)
-				.ok_or(PqChannelError::InvalidState("missing remote MuSig2 nonces for commit"))?;
-			let (ephem_handle, signer_nonces) = self
-				.signer
-				.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
-				.map_err(|_| PqChannelError::SignerError)?;
-			let partials = self
-				.signer
-				.sign_funding_musig2_partials(
-					ephem_handle,
-					&remote.funding_secp,
-					&remote.funding_p521,
-					&remote_nonces,
-					&fast_secp,
-					&fast_p521,
-					&emerg_secp,
-					&emerg_p521,
-				)
-				.map_err(|_| PqChannelError::SignerError)?;
-			let emerg_shrincs_sig = self
-				.signer
-				.sign_commitment_funding_shrincs(commitment_number, &emerg_shrincs, false)
-				.map_err(|_| PqChannelError::SignerError)?;
-			Ok((Vec::new(), Some(signer_nonces), Some(partials), emerg_shrincs_sig))
-		} else {
-			let sig = self
-				.signer
-				.sign_funding_p2mr_input(
-					PqFundingLeafKind::Commitment(commitment_number),
-					&fast_secp,
-					&fast_p521,
-					&fast_shrincs,
-					false,
-				)
-				.map_err(|_| PqChannelError::SignerError)?;
-			Ok((sig.to_wire_bytes(), None, None, Vec::new()))
-		}
+		let emergency_leaf = funding_tree
+			.emergency_leaf
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+		let (emerg_secp, emerg_p521, emerg_shrincs) =
+			Self::sighashes_for_leaf(tx, &spent, emergency_leaf)?;
+		let remote = self
+			.remote_pubkeys
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+		let remote_nonces = *self
+			.remote_commit_nonces
+			.get(&commitment_number)
+			.ok_or(PqChannelError::InvalidState("missing remote MuSig2 nonces for commit"))?;
+		let (ephem_handle, signer_nonces) = self
+			.signer
+			.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let partials = self
+			.signer
+			.sign_funding_musig2_partials(
+				ephem_handle,
+				&remote.funding_secp,
+				&remote.funding_p521,
+				&remote_nonces,
+				&fast_secp,
+				&fast_p521,
+				&emerg_secp,
+				&emerg_p521,
+			)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let emerg_shrincs_sig = self
+			.signer
+			.sign_commitment_funding_shrincs(commitment_number, &emerg_shrincs, false)
+			.map_err(|_| PqChannelError::SignerError)?;
+		Ok((Vec::new(), Some(signer_nonces), Some(partials), emerg_shrincs_sig))
 	}
 
 	fn verify_and_store_local_commitment_funding(
-		&mut self, commitment_number: u64, tx: &Transaction, wire_sig: &[u8],
+		&mut self, commitment_number: u64, tx: &Transaction, _wire_sig: &[u8],
 		signer_nonces: Option<DualLeafMusig2Nonces>,
 		remote_partials: Option<DualLeafMusig2PartialSigs>, emergency_shrincs_sig: &[u8],
 	) -> Result<(Option<PqSignature>, Option<StoredMusig2FundingSigs>), PqChannelError> {
 		let funding_tree = self.funding_tree()?;
 		let spent = [self.funding_txout()?];
-		let (fast_secp, fast_p521, fast_shrincs) =
+		let (fast_secp, fast_p521, _) =
 			Self::sighashes_for_leaf(tx, &spent, &funding_tree.pqc_leaf)?;
-		let remote = self
+		let emergency_leaf = funding_tree
+			.emergency_leaf
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+		let (emerg_secp, emerg_p521, emerg_shrincs) =
+			Self::sighashes_for_leaf(tx, &spent, emergency_leaf)?;
+		let remote_signer_nonces = signer_nonces
+			.ok_or(PqChannelError::InvalidSignature("missing MuSig2 signer nonces"))?;
+		let remote_partials = remote_partials
+			.ok_or(PqChannelError::InvalidSignature("missing MuSig2 partial sigs"))?;
+		let remote_shrincs_pk = self
 			.remote_pubkeys
 			.as_ref()
-			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
-
-		if self.mode == PqChannelMode::HashstoneTree {
-			let emergency_leaf = funding_tree
-				.emergency_leaf
-				.as_ref()
-				.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
-			let (emerg_secp, emerg_p521, emerg_shrincs) =
-				Self::sighashes_for_leaf(tx, &spent, emergency_leaf)?;
-			let remote_signer_nonces = signer_nonces
-				.ok_or(PqChannelError::InvalidSignature("missing MuSig2 signer nonces"))?;
-			let remote_partials = remote_partials
-				.ok_or(PqChannelError::InvalidSignature("missing MuSig2 partial sigs"))?;
-			if !verify_shrincs_signature(
-				&remote.funding_shrincs,
-				&emerg_shrincs,
-				emergency_shrincs_sig,
-			) {
-				return Err(PqChannelError::InvalidSignature(
-					"bad emergency funding SHRINCS signature",
-				));
-			}
-			let (local_handle, local_pub_nonces) = self
-				.local_commit_nonces
-				.remove(&commitment_number)
-				.ok_or(PqChannelError::InvalidState("missing local MuSig2 nonce for commit"))?;
-			let local = self.signer.pubkeys();
-			verify_dual_ecc_musig2_partial(
-				&local.funding_secp,
-				&remote.funding_secp,
-				&local.funding_p521,
-				&remote.funding_p521,
-				&local_pub_nonces.fast,
-				&remote_signer_nonces.fast,
-				&fast_secp,
-				&fast_p521,
-				&remote_partials.fast,
-			)
-			.map_err(|_| PqChannelError::InvalidSignature("bad fast MuSig2 partial"))?;
-			verify_dual_ecc_musig2_partial(
-				&local.funding_secp,
-				&remote.funding_secp,
-				&local.funding_p521,
-				&remote.funding_p521,
-				&local_pub_nonces.emergency,
-				&remote_signer_nonces.emergency,
-				&emerg_secp,
-				&emerg_p521,
-				&remote_partials.emergency,
-			)
-			.map_err(|_| PqChannelError::InvalidSignature("bad emergency MuSig2 partial"))?;
-
-			// Co-sign our own nonce handle immediately and combine into ready-to-broadcast sigs!
-			let local_partials = self
-				.signer
-				.sign_funding_musig2_partials(
-					local_handle,
-					&remote.funding_secp,
-					&remote.funding_p521,
-					&remote_signer_nonces,
-					&fast_secp,
-					&fast_p521,
-					&emerg_secp,
-					&emerg_p521,
-				)
-				.map_err(|_| PqChannelError::SignerError)?;
-			let (fast_secp_sig, fast_p521_sig) = combine_dual_ecc_musig2_partials(
-				&local.funding_secp,
-				&remote.funding_secp,
-				&local.funding_p521,
-				&remote.funding_p521,
-				&local_pub_nonces.fast,
-				&remote_signer_nonces.fast,
-				&fast_secp,
-				&fast_p521,
-				&local_partials.fast,
-				&remote_partials.fast,
-			)
-			.map_err(|_| PqChannelError::InvalidSignature("fast MuSig2 combine failed"))?;
-			let (emergency_secp_sig, emergency_p521_sig) = combine_dual_ecc_musig2_partials(
-				&local.funding_secp,
-				&remote.funding_secp,
-				&local.funding_p521,
-				&remote.funding_p521,
-				&local_pub_nonces.emergency,
-				&remote_signer_nonces.emergency,
-				&emerg_secp,
-				&emerg_p521,
-				&local_partials.emergency,
-				&remote_partials.emergency,
-			)
-			.map_err(|_| PqChannelError::InvalidSignature("emergency MuSig2 combine failed"))?;
-
-			Ok((
-				None,
-				Some(StoredMusig2FundingSigs {
-					fast_secp_sig,
-					fast_p521_sig,
-					emergency_secp_sig,
-					emergency_p521_sig,
-					remote_emergency_shrincs_sig: emergency_shrincs_sig.to_vec(),
-				}),
-			))
-		} else {
-			let remote_sig = PqSignature::from_wire_bytes(self.mode, wire_sig, false)
-				.map_err(PqChannelError::InvalidSignature)?;
-			if !verify_pq_signature(
-				self.mode,
-				&remote.funding_secp,
-				&remote.funding_p521,
-				&remote.funding_shrincs,
-				&fast_secp,
-				&fast_p521,
-				&fast_shrincs,
-				&remote_sig,
-			) {
-				return Err(PqChannelError::InvalidSignature("bad commitment funding signature"));
-			}
-			Ok((Some(remote_sig), None))
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?
+			.funding_shrincs;
+		if !verify_shrincs_signature(&remote_shrincs_pk, &emerg_shrincs, emergency_shrincs_sig) {
+			return Err(PqChannelError::InvalidSignature(
+				"bad emergency funding SHRINCS signature",
+			));
 		}
+		let (local_handle, local_pub_nonces) = self
+			.local_commit_nonces
+			.remove(&commitment_number)
+			.ok_or(PqChannelError::InvalidState("missing local MuSig2 nonce for commit"))?;
+		self.verify_funding_musig2_partial(
+			&local_pub_nonces.fast,
+			&remote_signer_nonces.fast,
+			&fast_secp,
+			&fast_p521,
+			&remote_partials.fast,
+		)?;
+		self.verify_funding_musig2_partial(
+			&local_pub_nonces.emergency,
+			&remote_signer_nonces.emergency,
+			&emerg_secp,
+			&emerg_p521,
+			&remote_partials.emergency,
+		)?;
+
+		let remote = self.remote_pubkeys.as_ref().unwrap();
+		let local_partials = self
+			.signer
+			.sign_funding_musig2_partials(
+				local_handle,
+				&remote.funding_secp,
+				&remote.funding_p521,
+				&remote_signer_nonces,
+				&fast_secp,
+				&fast_p521,
+				&emerg_secp,
+				&emerg_p521,
+			)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let (fast_secp_sig, fast_p521_sig) = self.combine_funding_musig2_partials(
+			&local_pub_nonces.fast,
+			&remote_signer_nonces.fast,
+			&fast_secp,
+			&fast_p521,
+			&local_partials.fast,
+			&remote_partials.fast,
+		)?;
+		let (emergency_secp_sig, emergency_p521_sig) = self.combine_funding_musig2_partials(
+			&local_pub_nonces.emergency,
+			&remote_signer_nonces.emergency,
+			&emerg_secp,
+			&emerg_p521,
+			&local_partials.emergency,
+			&remote_partials.emergency,
+		)?;
+
+		Ok((
+			None,
+			Some(StoredMusig2FundingSigs {
+				fast_secp_sig,
+				fast_p521_sig,
+				emergency_secp_sig,
+				emergency_p521_sig,
+				remote_emergency_shrincs_sig: emergency_shrincs_sig.to_vec(),
+			}),
+		))
 	}
 
 	/// Opener: binds the funding outpoint and signs accepter's initial commitment 0.
@@ -2683,11 +2608,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		)?;
 		let (signature, signer_nonces, musig2_partials, emergency_shrincs_sig) =
 			self.sign_remote_commitment_funding(0, &built.tx)?;
-		let next_nonces = if self.mode == PqChannelMode::HashstoneTree {
-			Some(self.ensure_local_commit_nonces(0)?)
-		} else {
-			None
-		};
+		let next_nonces = Some(self.ensure_local_commit_nonces(0)?);
 		self.pending_remote_snapshots.insert(0, self.snapshot.clone());
 		Ok(PqFundingCreatedMsg {
 			channel_id: self.channel_id,
@@ -2709,12 +2630,10 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			return Err(PqChannelError::InvalidState("accepter not awaiting funding_created"));
 		}
 		self.funding_outpoint = Some(msg.funding_outpoint);
-		if self.mode == PqChannelMode::HashstoneTree {
-			let op_nonces = msg
-				.next_nonces
-				.ok_or(PqChannelError::InvalidState("missing opener commit 0 nonces"))?;
-			self.remote_commit_nonces.insert(0, op_nonces);
-		}
+		let op_nonces = msg
+			.next_nonces
+			.ok_or(PqChannelError::InvalidState("missing opener commit 0 nonces"))?;
+		self.remote_commit_nonces.insert(0, op_nonces);
 		let local_rev0 = self.signer.revocation_hash(0);
 		let local_htlc0 = self
 			.signer
@@ -2830,11 +2749,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.signer
 			.per_commitment_htlc_shrincs_pubkey(1, true)
 			.map_err(|_| PqChannelError::SignerError)?;
-		let next_nonces = if self.mode == PqChannelMode::HashstoneTree {
-			Some(self.ensure_local_commit_nonces(1)?)
-		} else {
-			None
-		};
+		let next_nonces = Some(self.ensure_local_commit_nonces(1)?);
 		Ok(PqChannelReadyMsg {
 			channel_id: self.channel_id,
 			next_revocation_hash: self.signer.revocation_hash(1),
@@ -2852,12 +2767,10 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		}
 		self.remote_revocation_hashes.insert(1, msg.next_revocation_hash);
 		self.remote_htlc_shrincs_pubkeys.insert(1, msg.next_htlc_shrincs_pubkey);
-		if self.mode == PqChannelMode::HashstoneTree {
-			let nonces = msg
-				.next_nonces
-				.ok_or(PqChannelError::InvalidState("missing next_nonces in channel_ready"))?;
-			self.remote_commit_nonces.insert(1, nonces);
-		}
+		let nonces = msg
+			.next_nonces
+			.ok_or(PqChannelError::InvalidState("missing next_nonces in channel_ready"))?;
+		self.remote_commit_nonces.insert(1, nonces);
 		self.turn_state = if self.compute_initial_turn_holder() {
 			PqTurnState::HoldIdle
 		} else {
@@ -3045,31 +2958,29 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 					.map_err(|_| PqChannelError::SignerError)?;
 				htlc_signatures.push((h_id, h_sig.to_wire_bytes()));
 
-				// On HashstoneTree, ALSO sign the triple-bagged emergency HTLC leaf!
-				if self.mode == PqChannelMode::HashstoneTree {
-					let emerg_leaf = if htlc.offered {
-						tree.emergency_timeout_leaf.as_ref()
-					} else {
-						tree.emergency_success_leaf.as_ref()
-					}
-					.ok_or(PqChannelError::InvalidState("missing emergency HTLC leaf"))?;
-					let (eh_secp, eh_p521, eh_shrincs) =
-						Self::sighashes_for_leaf(&htlc_tx, &h_spent, emerg_leaf)?;
-					let eh_sig = self
-						.signer
-						.sign_per_commitment_htlc_input(
-							next_num,
-							false,
-							leaf_idx,
-							true,
-							&eh_secp,
-							&eh_p521,
-							&eh_shrincs,
-							false,
-						)
-						.map_err(|_| PqChannelError::SignerError)?;
-					emergency_htlc_signatures.push((h_id, eh_sig.to_wire_bytes()));
+				// Always ALSO sign the PQ emergency HTLC leaf (TripleBagged or P521Shrincs)!
+				let emerg_leaf = if htlc.offered {
+					tree.emergency_timeout_leaf.as_ref()
+				} else {
+					tree.emergency_success_leaf.as_ref()
 				}
+				.ok_or(PqChannelError::InvalidState("missing emergency HTLC leaf"))?;
+				let (eh_secp, eh_p521, eh_shrincs) =
+					Self::sighashes_for_leaf(&htlc_tx, &h_spent, emerg_leaf)?;
+				let eh_sig = self
+					.signer
+					.sign_per_commitment_htlc_input(
+						next_num,
+						false,
+						leaf_idx,
+						true,
+						&eh_secp,
+						&eh_p521,
+						&eh_shrincs,
+						false,
+					)
+					.map_err(|_| PqChannelError::SignerError)?;
+				emergency_htlc_signatures.push((h_id, eh_sig.to_wire_bytes()));
 				htlc_slot = htlc_slot.checked_add(1).ok_or(PqChannelError::TooManyHtlcs)?;
 			}
 		}
@@ -3222,50 +3133,52 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 				}
 				verified_htlc_sigs.insert(h_id, parsed_sig);
 
-				if self.mode == PqChannelMode::HashstoneTree {
-					let raw_esig = emerg_sig_map.get(&h_id).ok_or(
-						PqChannelError::InvalidSignature("missing emergency HTLC signature"),
-					)?;
-					let parsed_esig = PqSignature::from_wire_bytes(self.mode, raw_esig, false)
-						.map_err(PqChannelError::InvalidSignature)?;
-					if !matches!(parsed_esig, PqSignature::TripleBagged { .. }) {
-						return Err(PqChannelError::InvalidSignature(
-							"emergency HTLC signature must be triple-bagged",
-						));
-					}
-					let emerg_leaf = if htlc.offered {
-						tree.emergency_timeout_leaf.as_ref()
-					} else {
-						tree.emergency_success_leaf.as_ref()
-					}
-					.ok_or(PqChannelError::InvalidState("missing emergency HTLC leaf"))?;
-					let (eh_secp, eh_p521, eh_shrincs) =
-						Self::sighashes_for_leaf(&htlc_tx, &h_spent, emerg_leaf)?;
-					if !verify_pq_signature(
-						self.mode,
-						&remote.htlc_secp,
-						&remote.htlc_p521,
-						&msg.signer_htlc_shrincs_pubkey,
-						&eh_secp,
-						&eh_p521,
-						&eh_shrincs,
-						&parsed_esig,
-					) {
-						return Err(PqChannelError::InvalidSignature(
-							"bad emergency HTLC signature",
-						));
-					}
-					verified_emergency_htlc_sigs.insert(h_id, parsed_esig);
+				let raw_esig = emerg_sig_map.get(&h_id).ok_or(
+					PqChannelError::InvalidSignature("missing emergency HTLC signature"),
+				)?;
+				let parsed_esig = PqSignature::from_wire_bytes(self.mode, raw_esig, false)
+					.map_err(PqChannelError::InvalidSignature)?;
+				let expected_emerg = match self.mode {
+					PqChannelMode::HashstoneTree => {
+						matches!(parsed_esig, PqSignature::TripleBagged { .. })
+					},
+					PqChannelMode::P521Tree => {
+						matches!(parsed_esig, PqSignature::P521Shrincs { .. })
+					},
+				};
+				if !expected_emerg {
+					return Err(PqChannelError::InvalidSignature(
+						"emergency HTLC signature variant mismatch",
+					));
 				}
+				let emerg_leaf = if htlc.offered {
+					tree.emergency_timeout_leaf.as_ref()
+				} else {
+					tree.emergency_success_leaf.as_ref()
+				}
+				.ok_or(PqChannelError::InvalidState("missing emergency HTLC leaf"))?;
+				let (eh_secp, eh_p521, eh_shrincs) =
+					Self::sighashes_for_leaf(&htlc_tx, &h_spent, emerg_leaf)?;
+				if !verify_pq_signature(
+					self.mode,
+					&remote.htlc_secp,
+					&remote.htlc_p521,
+					&msg.signer_htlc_shrincs_pubkey,
+					&eh_secp,
+					&eh_p521,
+					&eh_shrincs,
+					&parsed_esig,
+				) {
+					return Err(PqChannelError::InvalidSignature("bad emergency HTLC signature"));
+				}
+				verified_emergency_htlc_sigs.insert(h_id, parsed_esig);
 			}
 		}
 
 		if verified_htlc_sigs.len() != msg.htlc_signatures.len() {
 			return Err(PqChannelError::InvalidSignature("unexpected extra HTLC signatures"));
 		}
-		if self.mode == PqChannelMode::HashstoneTree
-			&& verified_emergency_htlc_sigs.len() != msg.emergency_htlc_signatures.len()
-		{
+		if verified_emergency_htlc_sigs.len() != msg.emergency_htlc_signatures.len() {
 			return Err(PqChannelError::InvalidSignature(
 				"unexpected extra emergency HTLC signatures",
 			));
@@ -3294,11 +3207,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.signer
 			.per_commitment_htlc_shrincs_pubkey(next_commit, true)
 			.map_err(|_| PqChannelError::SignerError)?;
-		let next_nonces = if self.mode == PqChannelMode::HashstoneTree {
-			Some(self.ensure_local_commit_nonces(next_commit)?)
-		} else {
-			None
-		};
+		let next_nonces = Some(self.ensure_local_commit_nonces(next_commit)?);
 		let raa = PqRevokeAndAckMsg {
 			channel_id: self.channel_id,
 			revoked_commitment_number: revoked_num,
@@ -3348,12 +3257,10 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		let next_remote = msg.revoked_commitment_number + 2;
 		self.remote_revocation_hashes.insert(next_remote, msg.next_revocation_hash);
 		self.remote_htlc_shrincs_pubkeys.insert(next_remote, msg.next_htlc_shrincs_pubkey);
-		if self.mode == PqChannelMode::HashstoneTree {
-			let nonces = msg
-				.next_nonces
-				.ok_or(PqChannelError::InvalidState("missing next_nonces in revoke_and_ack"))?;
-			self.remote_commit_nonces.insert(next_remote, nonces);
-		}
+		let nonces = msg
+			.next_nonces
+			.ok_or(PqChannelError::InvalidState("missing next_nonces in revoke_and_ack"))?;
+		self.remote_commit_nonces.insert(next_remote, nonces);
 		match self.turn_state {
 			PqTurnState::Signed => self.turn_state = PqTurnState::Revoked,
 			PqTurnState::Answered => self.turn_state = PqTurnState::WaitIdle,
@@ -3393,12 +3300,8 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		self.funding_tree()
 	}
 
-	/// Generates (or returns cached) local dual-leaf MuSig2 nonces for cooperative close on
-	/// [`PqChannelMode::HashstoneTree`] (`Ok(None)` for non-MuSig2 modes).
+	/// Generates (or returns cached) local dual-leaf MuSig2 nonces for cooperative close.
 	pub fn prepare_closing_nonces(&mut self) -> Result<Option<DualLeafMusig2Nonces>, PqChannelError> {
-		if self.mode != PqChannelMode::HashstoneTree {
-			return Ok(None);
-		}
 		if let Some((_, pub_nonces)) = self.local_closing_nonce {
 			return Ok(Some(pub_nonces));
 		}
@@ -3423,11 +3326,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 	}
 
 	/// Signs a cooperative closing transaction for `close_attempt` (`0` = `564 B` shallow leaf,
-	/// `1` = `580 B` RBF #1, etc.).
-	///
-	/// For [`PqChannelMode::HashstoneTree`], signs BOTH fast MuSig2 and triple-bagged emergency
-	/// MuSig2 + `564 B` SHRINCS closing leaf (requires [`Self::prepare_closing_nonces`] and
-	/// [`Self::receive_remote_closing_nonces`] to have completed).
+	/// `1` = `580 B` RBF #1, etc.), signing BOTH the fast MuSig2 leaf and the PQ emergency leaf.
 	pub fn sign_closing_tx_attempt(
 		&mut self, fee_satoshis: u64, close_attempt: u8, opener_spk: ScriptBuf,
 		accepter_spk: ScriptBuf, force_stateless: bool,
@@ -3436,6 +3335,18 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			return Err(PqChannelError::InvalidState(
 				"cannot cooperatively close with active HTLCs",
 			));
+		}
+		if let Some((f, a, partials, ref emerg_s)) = self.local_closing_musig2_cache {
+			if f == fee_satoshis && a == close_attempt {
+				return Ok(PqClosingSignedMsg {
+					channel_id: self.channel_id,
+					fee_satoshis,
+					close_attempt,
+					signature: Vec::new(),
+					musig2_partials: Some(partials),
+					emergency_shrincs_sig: emerg_s.clone(),
+				});
+			}
 		}
 		let funding_outpoint =
 			self.funding_outpoint.ok_or(PqChannelError::InvalidState("funding outpoint unset"))?;
@@ -3454,84 +3365,49 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		);
 		let funding_tree = self.funding_tree()?;
 		let spent = [self.funding_txout()?];
-		let (sh_secp, sh_p521, sh_shrincs) =
-			Self::sighashes_for_leaf(&tx, &spent, &funding_tree.pqc_leaf)?;
-
-		if self.mode == PqChannelMode::HashstoneTree {
-			if let Some((f, a, partials, ref emerg_s)) = self.local_closing_musig2_cache {
-				if f == fee_satoshis && a == close_attempt {
-					return Ok(PqClosingSignedMsg {
-						channel_id: self.channel_id,
-						fee_satoshis,
-						close_attempt,
-						signature: Vec::new(),
-						musig2_partials: Some(partials),
-						emergency_shrincs_sig: emerg_s.clone(),
-					});
-				}
-			}
-			let emergency_leaf = funding_tree
-				.emergency_leaf
-				.as_ref()
-				.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
-			let (emerg_secp, emerg_p521, emerg_shrincs) =
-				Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
-			let (local_handle, _) = self
-				.local_closing_nonce
-				.ok_or(PqChannelError::InvalidState("missing local closing MuSig2 nonces"))?;
-			let remote_nonces = self
-				.remote_closing_nonces
-				.ok_or(PqChannelError::InvalidState("missing remote closing MuSig2 nonces"))?;
-			let remote = self
-				.remote_pubkeys
-				.as_ref()
-				.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
-			let partials = self
-				.signer
-				.sign_funding_musig2_partials(
-					local_handle,
-					&remote.funding_secp,
-					&remote.funding_p521,
-					&remote_nonces,
-					&sh_secp,
-					&sh_p521,
-					&emerg_secp,
-					&emerg_p521,
-				)
-				.map_err(|_| PqChannelError::SignerError)?;
-			let emerg_shrincs_sig = self
-				.signer
-				.sign_closing_funding_shrincs(close_attempt, &emerg_shrincs, force_stateless)
-				.map_err(|_| PqChannelError::SignerError)?;
-			self.local_closing_musig2_cache =
-				Some((fee_satoshis, close_attempt, partials, emerg_shrincs_sig.clone()));
-			return Ok(PqClosingSignedMsg {
-				channel_id: self.channel_id,
-				fee_satoshis,
-				close_attempt,
-				signature: Vec::new(),
-				musig2_partials: Some(partials),
-				emergency_shrincs_sig: emerg_shrincs_sig,
-			});
-		}
-
-		let sig = self
+		let (sh_secp, sh_p521, _) = Self::sighashes_for_leaf(&tx, &spent, &funding_tree.pqc_leaf)?;
+		let emergency_leaf = funding_tree
+			.emergency_leaf
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+		let (emerg_secp, emerg_p521, emerg_shrincs) =
+			Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
+		let (local_handle, _) = self
+			.local_closing_nonce
+			.ok_or(PqChannelError::InvalidState("missing local closing MuSig2 nonces"))?;
+		let remote_nonces = self
+			.remote_closing_nonces
+			.ok_or(PqChannelError::InvalidState("missing remote closing MuSig2 nonces"))?;
+		let remote = self
+			.remote_pubkeys
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+		let partials = self
 			.signer
-			.sign_funding_p2mr_input(
-				PqFundingLeafKind::Closing(close_attempt),
+			.sign_funding_musig2_partials(
+				local_handle,
+				&remote.funding_secp,
+				&remote.funding_p521,
+				&remote_nonces,
 				&sh_secp,
 				&sh_p521,
-				&sh_shrincs,
-				force_stateless,
+				&emerg_secp,
+				&emerg_p521,
 			)
 			.map_err(|_| PqChannelError::SignerError)?;
+		let emerg_shrincs_sig = self
+			.signer
+			.sign_closing_funding_shrincs(close_attempt, &emerg_shrincs, force_stateless)
+			.map_err(|_| PqChannelError::SignerError)?;
+		self.local_closing_musig2_cache =
+			Some((fee_satoshis, close_attempt, partials, emerg_shrincs_sig.clone()));
 		Ok(PqClosingSignedMsg {
 			channel_id: self.channel_id,
 			fee_satoshis,
 			close_attempt,
-			signature: sig.to_wire_bytes(),
-			musig2_partials: None,
-			emergency_shrincs_sig: Vec::new(),
+			signature: Vec::new(),
+			musig2_partials: Some(partials),
+			emergency_shrincs_sig: emerg_shrincs_sig,
 		})
 	}
 
@@ -3542,16 +3418,12 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		self.sign_closing_tx_attempt(fee_satoshis, 0, opener_spk, accepter_spk, false)
 	}
 
-	/// Signs cooperative closing transaction attempt 0 for the triple-bagged quantum-emergency
-	/// leaf of a [`PqChannelMode::HashstoneTree`] channel (carries both MuSig2 partials and
-	/// the `564 B` unbalanced closing SHRINCS signature).
+	/// Signs cooperative closing transaction attempt 0 for the PQ quantum-emergency leaf
+	/// (carries both MuSig2 partials and the `564 B` unbalanced closing SHRINCS signature).
 	pub fn sign_emergency_closing_tx(
 		&mut self, fee_satoshis: u64, opener_spk: ScriptBuf, accepter_spk: ScriptBuf,
 		force_stateless: bool,
 	) -> Result<PqClosingSignedMsg, PqChannelError> {
-		if self.mode != PqChannelMode::HashstoneTree {
-			return Err(PqChannelError::InvalidChannelType);
-		}
 		self.sign_closing_tx_attempt(fee_satoshis, 0, opener_spk, accepter_spk, force_stateless)
 	}
 
@@ -3563,11 +3435,11 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		self.finalize_closing_tx_with_options(opener_spk, accepter_spk, remote_msg, None, false)
 	}
 
-	/// Variant of [`Self::finalize_closing_tx`] reusing a previously computed `local_sig`
-	/// (for single-leaf modes) and supporting `use_emergency_pq` on [`PqChannelMode::HashstoneTree`].
+	/// Variant of [`Self::finalize_closing_tx`] supporting `use_emergency_pq` to broadcast the
+	/// PQ emergency leaf witness instead of the fast MuSig2 leaf.
 	pub fn finalize_closing_tx_with_options(
 		&mut self, opener_spk: ScriptBuf, accepter_spk: ScriptBuf, remote_msg: &PqClosingSignedMsg,
-		local_sig_override: Option<&PqSignature>, use_emergency_pq: bool,
+		_local_sig_override: Option<&PqSignature>, use_emergency_pq: bool,
 	) -> Result<Transaction, PqChannelError> {
 		if !self.snapshot.htlcs.is_empty() {
 			return Err(PqChannelError::InvalidState(
@@ -3592,130 +3464,80 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		let funding_tree = self.funding_tree()?;
 		let spent = [self.funding_txout()?];
 
-		if self.mode == PqChannelMode::HashstoneTree {
-			let remote_partials = remote_msg
-				.musig2_partials
-				.ok_or(PqChannelError::InvalidSignature("missing closing MuSig2 partials"))?;
-			let emergency_leaf = funding_tree
-				.emergency_leaf
-				.as_ref()
-				.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
-			let (fast_secp, fast_p521, _) =
-				Self::sighashes_for_leaf(&tx, &spent, &funding_tree.pqc_leaf)?;
-			let (emerg_secp, emerg_p521, emerg_shrincs) =
-				Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
+		let remote_partials = remote_msg
+			.musig2_partials
+			.ok_or(PqChannelError::InvalidSignature("missing closing MuSig2 partials"))?;
+		let emergency_leaf = funding_tree
+			.emergency_leaf
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+		let (fast_secp, fast_p521, _) =
+			Self::sighashes_for_leaf(&tx, &spent, &funding_tree.pqc_leaf)?;
+		let (emerg_secp, emerg_p521, emerg_shrincs) =
+			Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
 
-			// Ensure local partials + SHRINCS sig exist (reuses cache if already signed).
-			let _ = self.sign_closing_tx_attempt(
-				remote_msg.fee_satoshis,
-				remote_msg.close_attempt,
-				opener_spk,
-				accepter_spk,
-				false,
-			)?;
-			let (_, _, local_partials, local_emerg_shrincs) = self
-				.local_closing_musig2_cache
-				.clone()
-				.ok_or(PqChannelError::InvalidState("missing local closing partials"))?;
-			let (_, local_pub_nonces) = self
-				.local_closing_nonce
-				.ok_or(PqChannelError::InvalidState("missing local closing nonces"))?;
-			let remote_pub_nonces = self
-				.remote_closing_nonces
-				.ok_or(PqChannelError::InvalidState("missing remote closing nonces"))?;
-			let local = self.signer.pubkeys();
-			let remote = self.remote_pubkeys.as_ref().unwrap();
+		// Ensure local partials + SHRINCS sig exist (reuses cache if already signed).
+		let _ = self.sign_closing_tx_attempt(
+			remote_msg.fee_satoshis,
+			remote_msg.close_attempt,
+			opener_spk,
+			accepter_spk,
+			false,
+		)?;
+		let (_, _, local_partials, local_emerg_shrincs) = self
+			.local_closing_musig2_cache
+			.clone()
+			.ok_or(PqChannelError::InvalidState("missing local closing partials"))?;
+		let (_, local_pub_nonces) = self
+			.local_closing_nonce
+			.ok_or(PqChannelError::InvalidState("missing local closing nonces"))?;
+		let remote_pub_nonces = self
+			.remote_closing_nonces
+			.ok_or(PqChannelError::InvalidState("missing remote closing nonces"))?;
+		let remote_shrincs_pk = self.remote_pubkeys.as_ref().unwrap().funding_shrincs;
 
-			if use_emergency_pq {
-				if !verify_shrincs_signature(
-					&remote.funding_shrincs,
-					&emerg_shrincs,
-					&remote_msg.emergency_shrincs_sig,
-				) {
-					return Err(PqChannelError::InvalidSignature(
-						"bad emergency closing SHRINCS signature",
-					));
-				}
-				let (agg_secp, agg_p521) = combine_dual_ecc_musig2_partials(
-					&local.funding_secp,
-					&remote.funding_secp,
-					&local.funding_p521,
-					&remote.funding_p521,
-					&local_pub_nonces.emergency,
-					&remote_pub_nonces.emergency,
-					&emerg_secp,
-					&emerg_p521,
-					&local_partials.emergency,
-					&remote_partials.emergency,
-				)
-				.map_err(|_| {
-					PqChannelError::InvalidSignature("bad emergency closing MuSig2 partials")
-				})?;
-				let (s1, s2) = if funding_tree.local_first {
-					(local_emerg_shrincs.as_slice(), remote_msg.emergency_shrincs_sig.as_slice())
-				} else {
-					(remote_msg.emergency_shrincs_sig.as_slice(), local_emerg_shrincs.as_slice())
-				};
-				tx.input[0].witness =
-					build_witness_funding_musig2_triple(emergency_leaf, &agg_secp, &agg_p521, s1, s2);
-			} else {
-				let (agg_secp, agg_p521) = combine_dual_ecc_musig2_partials(
-					&local.funding_secp,
-					&remote.funding_secp,
-					&local.funding_p521,
-					&remote.funding_p521,
-					&local_pub_nonces.fast,
-					&remote_pub_nonces.fast,
-					&fast_secp,
-					&fast_p521,
-					&local_partials.fast,
-					&remote_partials.fast,
-				)
-				.map_err(|_| PqChannelError::InvalidSignature("bad fast closing MuSig2 partials"))?;
-				tx.input[0].witness =
-					build_witness_funding_musig2_fast(&funding_tree.pqc_leaf, &agg_secp, &agg_p521);
+		if use_emergency_pq {
+			if !verify_shrincs_signature(
+				&remote_shrincs_pk,
+				&emerg_shrincs,
+				&remote_msg.emergency_shrincs_sig,
+			) {
+				return Err(PqChannelError::InvalidSignature(
+					"bad emergency closing SHRINCS signature",
+				));
 			}
-			self.phase = PqChannelPhase::Closed;
-			return Ok(tx);
-		}
-
-		let remote_sig = PqSignature::from_wire_bytes(self.mode, &remote_msg.signature, false)
-			.map_err(PqChannelError::InvalidSignature)?;
-		let active_leaf = &funding_tree.pqc_leaf;
-		let (sh_secp, sh_p521, sh_shrincs) = Self::sighashes_for_leaf(&tx, &spent, active_leaf)?;
-		let remote = self.remote_pubkeys.as_ref().unwrap();
-		if !verify_pq_signature(
-			self.mode,
-			&remote.funding_secp,
-			&remote.funding_p521,
-			&remote.funding_shrincs,
-			&sh_secp,
-			&sh_p521,
-			&sh_shrincs,
-			&remote_sig,
-		) {
-			return Err(PqChannelError::InvalidSignature("bad closing signature"));
-		}
-		let local_sig = match local_sig_override {
-			Some(sig) => sig.clone(),
-			None => self
-				.signer
-				.sign_funding_p2mr_input(
-					PqFundingLeafKind::Closing(remote_msg.close_attempt),
-					&sh_secp,
-					&sh_p521,
-					&sh_shrincs,
-					false,
-				)
-				.map_err(|_| PqChannelError::SignerError)?,
-		};
-		let (sig1, sig2) = if funding_tree.local_first {
-			(&local_sig, &remote_sig)
+			let (agg_secp, agg_p521) = self.combine_funding_musig2_partials(
+				&local_pub_nonces.emergency,
+				&remote_pub_nonces.emergency,
+				&emerg_secp,
+				&emerg_p521,
+				&local_partials.emergency,
+				&remote_partials.emergency,
+			)?;
+			let (s1, s2) = if funding_tree.local_first {
+				(local_emerg_shrincs.as_slice(), remote_msg.emergency_shrincs_sig.as_slice())
+			} else {
+				(remote_msg.emergency_shrincs_sig.as_slice(), local_emerg_shrincs.as_slice())
+			};
+			tx.input[0].witness = self.build_funding_emergency_witness(
+				emergency_leaf,
+				&agg_secp,
+				&agg_p521,
+				s1,
+				s2,
+			);
 		} else {
-			(&remote_sig, &local_sig)
-		};
-		tx.input[0].witness = build_witness_2of2(active_leaf, sig1, sig2, &[])
-			.map_err(PqChannelError::InvalidSignature)?;
+			let (agg_secp, agg_p521) = self.combine_funding_musig2_partials(
+				&local_pub_nonces.fast,
+				&remote_pub_nonces.fast,
+				&fast_secp,
+				&fast_p521,
+				&local_partials.fast,
+				&remote_partials.fast,
+			)?;
+			tx.input[0].witness =
+				self.build_funding_fast_witness(&funding_tree.pqc_leaf, &agg_secp, &agg_p521);
+		}
 		self.phase = PqChannelPhase::Closed;
 		Ok(tx)
 	}
@@ -3778,65 +3600,39 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		let funding_tree = self.funding_tree()?;
 		let spent = [self.funding_txout()?];
 
-		if self.mode == PqChannelMode::HashstoneTree {
-			let musig = stored
-				.musig2_funding_sigs
+		let musig = stored
+			.musig2_funding_sigs
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("missing stored MuSig2 funding sigs"))?;
+		if use_emergency_pq {
+			let emergency_leaf = funding_tree
+				.emergency_leaf
 				.as_ref()
-				.ok_or(PqChannelError::InvalidState("missing stored MuSig2 funding sigs"))?;
-			if use_emergency_pq {
-				let emergency_leaf = funding_tree
-					.emergency_leaf
-					.as_ref()
-					.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
-				let (_, _, emerg_shrincs) =
-					Self::sighashes_for_leaf(&built.tx, &spent, emergency_leaf)?;
-				let local_shrincs = self
-					.signer
-					.sign_force_close_funding_shrincs(&emerg_shrincs, force_stateless)
-					.map_err(|_| PqChannelError::SignerError)?;
-				let (s1, s2) = if funding_tree.local_first {
-					(local_shrincs.as_slice(), musig.remote_emergency_shrincs_sig.as_slice())
-				} else {
-					(musig.remote_emergency_shrincs_sig.as_slice(), local_shrincs.as_slice())
-				};
-				built.tx.input[0].witness = build_witness_funding_musig2_triple(
-					emergency_leaf,
-					&musig.emergency_secp_sig,
-					&musig.emergency_p521_sig,
-					s1,
-					s2,
-				);
-			} else {
-				built.tx.input[0].witness = build_witness_funding_musig2_fast(
-					&funding_tree.pqc_leaf,
-					&musig.fast_secp_sig,
-					&musig.fast_p521_sig,
-				);
-			}
-		} else {
-			let remote_funding_sig = stored
-				.remote_funding_sig
-				.as_ref()
-				.ok_or(PqChannelError::InvalidState("missing remote funding sig"))?;
-			let (sh_secp, sh_p521, sh_shrincs) =
-				Self::sighashes_for_leaf(&built.tx, &spent, &funding_tree.pqc_leaf)?;
-			let local_sig = self
+				.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+			let (_, _, emerg_shrincs) =
+				Self::sighashes_for_leaf(&built.tx, &spent, emergency_leaf)?;
+			let local_shrincs = self
 				.signer
-				.sign_funding_p2mr_input(
-					PqFundingLeafKind::ForceClose,
-					&sh_secp,
-					&sh_p521,
-					&sh_shrincs,
-					force_stateless,
-				)
+				.sign_force_close_funding_shrincs(&emerg_shrincs, force_stateless)
 				.map_err(|_| PqChannelError::SignerError)?;
-			let (sig1, sig2) = if funding_tree.local_first {
-				(&local_sig, remote_funding_sig)
+			let (s1, s2) = if funding_tree.local_first {
+				(local_shrincs.as_slice(), musig.remote_emergency_shrincs_sig.as_slice())
 			} else {
-				(remote_funding_sig, &local_sig)
+				(musig.remote_emergency_shrincs_sig.as_slice(), local_shrincs.as_slice())
 			};
-			built.tx.input[0].witness = build_witness_2of2(&funding_tree.pqc_leaf, sig1, sig2, &[])
-				.map_err(PqChannelError::InvalidSignature)?;
+			built.tx.input[0].witness = self.build_funding_emergency_witness(
+				emergency_leaf,
+				&musig.emergency_secp_sig,
+				&musig.emergency_p521_sig,
+				s1,
+				s2,
+			);
+		} else {
+			built.tx.input[0].witness = self.build_funding_fast_witness(
+				&funding_tree.pqc_leaf,
+				&musig.fast_secp_sig,
+				&musig.fast_p521_sig,
+			);
 		}
 
 		let commit_txid = built.tx.compute_txid();
@@ -3861,15 +3657,14 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 							destination_spk.clone(),
 						);
 						let c_spent = [built.tx.output[vout].clone()];
-						let leaf = if use_emergency_pq && self.mode == PqChannelMode::HashstoneTree {
+						let leaf = if use_emergency_pq {
 							tree.delayed_emergency_leaf.as_ref().unwrap_or(&tree.delayed_leaf)
 						} else {
 							&tree.delayed_leaf
 						};
 						let (c_secp, c_p521, c_shrincs) =
 							Self::sighashes_for_leaf(&claim, &c_spent, leaf)?;
-						let c_sig = if use_emergency_pq && self.mode == PqChannelMode::HashstoneTree
-						{
+						let c_sig = if use_emergency_pq {
 							self.signer
 								.sign_p2mr_emergency_input(
 									PqRole::DelayedPayment,
@@ -3909,8 +3704,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 						})
 						.map(|h| h.id);
 					if let Some(h_id) = h_id {
-						let use_emerg_htlc =
-							use_emergency_pq && self.mode == PqChannelMode::HashstoneTree;
+						let use_emerg_htlc = use_emergency_pq;
 						let remote_htlc_sig = if use_emerg_htlc {
 							stored.remote_emergency_htlc_sigs.get(&h_id)
 						} else {
@@ -4017,7 +3811,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		}
 		let commit_num = self.decode_commitment_number(observed_tx)?;
 		let commit_txid = observed_tx.compute_txid();
-		let use_emerg = use_emergency_pq && self.mode == PqChannelMode::HashstoneTree;
+		let use_emerg = use_emergency_pq;
 		let our_remote_htlc_pk = self
 			.signer
 			.per_commitment_htlc_shrincs_pubkey(commit_num, false)
@@ -4604,18 +4398,13 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 		}
 	}
 
-	/// Returns the PQ channel [`InitFeatures`] advertised by this manager.
+	/// Returns the PQ channel [`InitFeatures`] advertised by this manager (strict 2-tier ladder).
 	pub fn advertised_init_features(&self) -> InitFeatures {
 		let mut f = InitFeatures::empty();
 		let policy = self.inner.lock().unwrap().config.default_policy;
 		if !matches!(policy, ChannelCryptoPolicy::ClassicalOnly) {
-			f.set_p2mr_hashcover_hybrid_optional();
-			f.set_p2mr_hashcover_shrincs_optional();
-			f.set_p2mr_hashstone_triple_optional();
-			f.set_p2mr_hashstone_p521_shrincs_optional();
-			f.set_p2mr_hashstone_ecc_p521_optional();
-			f.set_p2mr_hashstone_p521_optional();
 			f.set_p2mr_hashstone_tree_optional();
+			f.set_p2mr_p521_tree_optional();
 			f.set_anchor_zero_fee_commitments_optional();
 		}
 		f
@@ -5061,9 +4850,6 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 					"cannot cooperatively close with active HTLCs",
 				));
 			}
-			if use_emergency_shrincs && entry.state.mode != PqChannelMode::HashstoneTree {
-				return Err(PqChannelError::InvalidChannelType);
-			}
 			let closing_nonces = entry.state.prepare_closing_nonces()?;
 			entry.local_closing_spk = Some(local_scriptpubkey.clone());
 			entry.closing_fee_sat = Some(fee_satoshis);
@@ -5178,11 +4964,6 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 			} else {
 				entry.state.sign_closing_tx(fee, opener_spk.clone(), accepter_spk.clone())?
 			};
-			if entry.state.mode != PqChannelMode::HashstoneTree {
-				let parsed = PqSignature::from_wire_bytes(entry.state.mode, &sig.signature, false)
-					.map_err(PqChannelError::InvalidSignature)?;
-				entry.local_closing_sig = Some(parsed);
-			}
 			entry.local_closing_sent = true;
 			outgoing_sig = Some(sig);
 		}
@@ -5717,18 +5498,13 @@ mod tests {
 
 	fn pq_init_features() -> InitFeatures {
 		let mut f = InitFeatures::empty();
-		f.set_p2mr_hashcover_hybrid_optional();
-		f.set_p2mr_hashcover_shrincs_optional();
-		f.set_p2mr_hashstone_triple_optional();
-		f.set_p2mr_hashstone_p521_shrincs_optional();
-		f.set_p2mr_hashstone_ecc_p521_optional();
-		f.set_p2mr_hashstone_p521_optional();
 		f.set_p2mr_hashstone_tree_optional();
+		f.set_p2mr_p521_tree_optional();
 		f.set_anchor_zero_fee_commitments_optional();
 		f
 	}
 
-	/// Independent cryptographic verifier for any Hashcover / Hashstone P2MR witness:
+	/// Independent cryptographic verifier for any 2-leaf Hashstone / P-521 P2MR witness:
 	/// checks control block Merkle inclusion proof against the spent `OP_2 <merkle_root>`
 	/// scriptPubKey, plus every secp256k1 (`0x00`), P-521 (`0x04`), and SHRINCS (`0x03`)
 	/// signature against its respective BIP 342 P2MR sighash.
@@ -5772,68 +5548,108 @@ mod tests {
 
 		let stack = &wit[..wit.len() - 2];
 		let n_keys = expected_keys.len();
-		let eff_mode = match (mode, emergency) {
-			(PqChannelMode::HashstoneTree, true) => PqChannelMode::TripleBagged,
-			(PqChannelMode::HashstoneTree, false) => PqChannelMode::EccP521,
-			(other, _) => other,
-		};
-		// HashstoneTree 2-of-2 funding leaves (102 B fast or 202 B triple-bagged) use MuSig2-aggregated ECC legs!
-		if mode == PqChannelMode::HashstoneTree
-			&& expected_keys.len() == 2
-			&& expected_extra_top.is_empty()
-			&& (script_bytes.len() == 102 || script_bytes.len() == 202)
-		{
-			let agg_secp =
-				crate::ln::pq_musig2::secp_musig2_agg_key(expected_keys[0].0, expected_keys[1].0)
-					.unwrap();
-			let agg_p521 =
-				crate::ln::pq_musig2::p521_musig2_agg_key(expected_keys[0].1, expected_keys[1].1)
-					.unwrap();
-			if !emergency {
-				assert_eq!(stack.len(), 2, "fast MuSig2 funding witness expects [p521_agg, secp_agg]");
-				let mut secp_arr = [0u8; 64];
-				secp_arr.copy_from_slice(stack[1]);
-				let agg_sig = PqSignature::EccP521 { secp: secp_arr, p521: stack[0].to_vec() };
-				assert!(verify_pq_signature(
-					PqChannelMode::EccP521,
-					&agg_secp,
-					&agg_p521,
-					expected_keys[0].2,
-					&sh_secp,
-					&sh_p521,
-					&sh_shrincs,
-					&agg_sig,
-				));
-				return;
-			} else {
-				assert_eq!(
-					stack.len(),
-					4,
-					"triple-bagged MuSig2+SHRINCS funding witness expects [s2, s1, p521_agg, secp_agg]"
-				);
-				let mut secp_arr = [0u8; 64];
-				secp_arr.copy_from_slice(stack[3]);
-				let agg_sig = PqSignature::EccP521 { secp: secp_arr, p521: stack[2].to_vec() };
-				assert!(verify_pq_signature(
-					PqChannelMode::EccP521,
-					&agg_secp,
-					&agg_p521,
-					expected_keys[0].2,
-					&sh_secp,
-					&sh_p521,
-					&sh_shrincs,
-					&agg_sig,
-				));
-				assert!(verify_shrincs_signature(expected_keys[0].2, &sh_shrincs, stack[1]));
-				assert!(verify_shrincs_signature(expected_keys[1].2, &sh_shrincs, stack[0]));
-				return;
+
+		// 2-of-2 funding leaves use MuSig2-aggregated ECC legs:
+		// - HashstoneTree: 102 B fast (secp_agg + p521_agg) or 202 B emergency (+ SHRINCS 1 & 2)
+		// - P521Tree: 68 B fast (p521_agg) or 168 B emergency (+ SHRINCS 1 & 2)
+		if expected_keys.len() == 2 && expected_extra_top.is_empty() {
+			if mode == PqChannelMode::HashstoneTree
+				&& (script_bytes.len() == 102 || script_bytes.len() == 202)
+			{
+				let agg_secp = crate::ln::pq_musig2::secp_musig2_agg_key(
+					expected_keys[0].0,
+					expected_keys[1].0,
+				)
+				.unwrap();
+				let agg_p521 = crate::ln::pq_musig2::p521_musig2_agg_key(
+					expected_keys[0].1,
+					expected_keys[1].1,
+				)
+				.unwrap();
+				if !emergency {
+					assert_eq!(stack.len(), 2);
+					let mut secp_arr = [0u8; 64];
+					secp_arr.copy_from_slice(stack[1]);
+					let agg_sig =
+						PqSignature::EccP521 { secp: secp_arr, p521: stack[0].to_vec() };
+					assert!(verify_pq_signature(
+						PqChannelMode::HashstoneTree,
+						&agg_secp,
+						&agg_p521,
+						expected_keys[0].2,
+						&sh_secp,
+						&sh_p521,
+						&sh_shrincs,
+						&agg_sig,
+					));
+					return;
+				} else {
+					assert_eq!(stack.len(), 4);
+					let mut secp_arr = [0u8; 64];
+					secp_arr.copy_from_slice(stack[3]);
+					let agg_sig =
+						PqSignature::EccP521 { secp: secp_arr, p521: stack[2].to_vec() };
+					assert!(verify_pq_signature(
+						PqChannelMode::HashstoneTree,
+						&agg_secp,
+						&agg_p521,
+						expected_keys[0].2,
+						&sh_secp,
+						&sh_p521,
+						&sh_shrincs,
+						&agg_sig,
+					));
+					assert!(verify_shrincs_signature(expected_keys[0].2, &sh_shrincs, stack[1]));
+					assert!(verify_shrincs_signature(expected_keys[1].2, &sh_shrincs, stack[0]));
+					return;
+				}
+			}
+			if mode == PqChannelMode::P521Tree
+				&& (script_bytes.len() == 68 || script_bytes.len() == 168)
+			{
+				let agg_p521 = crate::ln::pq_musig2::p521_musig2_agg_key(
+					expected_keys[0].1,
+					expected_keys[1].1,
+				)
+				.unwrap();
+				if !emergency {
+					assert_eq!(stack.len(), 1);
+					let agg_sig = PqSignature::P521Only(stack[0].to_vec());
+					assert!(verify_pq_signature(
+						PqChannelMode::P521Tree,
+						expected_keys[0].0,
+						&agg_p521,
+						expected_keys[0].2,
+						&sh_secp,
+						&sh_p521,
+						&sh_shrincs,
+						&agg_sig,
+					));
+					return;
+				} else {
+					assert_eq!(stack.len(), 3);
+					let agg_sig = PqSignature::P521Only(stack[2].to_vec());
+					assert!(verify_pq_signature(
+						PqChannelMode::P521Tree,
+						expected_keys[0].0,
+						&agg_p521,
+						expected_keys[0].2,
+						&sh_secp,
+						&sh_p521,
+						&sh_shrincs,
+						&agg_sig,
+					));
+					assert!(verify_shrincs_signature(expected_keys[0].2, &sh_shrincs, stack[1]));
+					assert!(verify_shrincs_signature(expected_keys[1].2, &sh_shrincs, stack[0]));
+					return;
+				}
 			}
 		}
-		let legs_per_key = match eff_mode {
-			PqChannelMode::TripleBagged => 3,
-			PqChannelMode::Hybrid | PqChannelMode::P521Shrincs | PqChannelMode::EccP521 => 2,
-			PqChannelMode::PureShrincs | PqChannelMode::PureP521 => 1,
-			PqChannelMode::HashstoneTree => unreachable!(),
+
+		let legs_per_key = match (mode, emergency) {
+			(PqChannelMode::HashstoneTree, true) => 3,
+			(PqChannelMode::HashstoneTree, false) | (PqChannelMode::P521Tree, true) => 2,
+			(PqChannelMode::P521Tree, false) => 1,
 		};
 		assert_eq!(stack.len(), n_keys * legs_per_key + expected_extra_top.len());
 		for (i, extra) in expected_extra_top.iter().enumerate() {
@@ -5841,19 +5657,8 @@ mod tests {
 		}
 
 		for idx in 0..n_keys {
-			let pq_sig = match eff_mode {
-				PqChannelMode::Hybrid => {
-					let mut secp_arr = [0u8; 64];
-					secp_arr.copy_from_slice(stack[2 * n_keys - 1 - idx]);
-					PqSignature::Hybrid {
-						secp: secp_arr,
-						shrincs: stack[n_keys - 1 - idx].to_vec(),
-					}
-				},
-				PqChannelMode::PureShrincs => {
-					PqSignature::ShrincsOnly(stack[n_keys - 1 - idx].to_vec())
-				},
-				PqChannelMode::TripleBagged => {
+			let pq_sig = match (mode, emergency) {
+				(PqChannelMode::HashstoneTree, true) => {
 					let mut secp_arr = [0u8; 64];
 					secp_arr.copy_from_slice(stack[3 * n_keys - 1 - idx]);
 					PqSignature::TripleBagged {
@@ -5862,17 +5667,21 @@ mod tests {
 						shrincs: stack[n_keys - 1 - idx].to_vec(),
 					}
 				},
-				PqChannelMode::P521Shrincs => PqSignature::P521Shrincs {
+				(PqChannelMode::HashstoneTree, false) => {
+					let mut secp_arr = [0u8; 64];
+					secp_arr.copy_from_slice(stack[2 * n_keys - 1 - idx]);
+					PqSignature::EccP521 {
+						secp: secp_arr,
+						p521: stack[n_keys - 1 - idx].to_vec(),
+					}
+				},
+				(PqChannelMode::P521Tree, true) => PqSignature::P521Shrincs {
 					p521: stack[2 * n_keys - 1 - idx].to_vec(),
 					shrincs: stack[n_keys - 1 - idx].to_vec(),
 				},
-				PqChannelMode::EccP521 => {
-					let mut secp_arr = [0u8; 64];
-					secp_arr.copy_from_slice(stack[2 * n_keys - 1 - idx]);
-					PqSignature::EccP521 { secp: secp_arr, p521: stack[n_keys - 1 - idx].to_vec() }
+				(PqChannelMode::P521Tree, false) => {
+					PqSignature::P521Only(stack[n_keys - 1 - idx].to_vec())
 				},
-				PqChannelMode::PureP521 => PqSignature::P521Only(stack[n_keys - 1 - idx].to_vec()),
-				PqChannelMode::HashstoneTree => unreachable!(),
 			};
 			let (secp_pk, p521_pk, shrincs_pk) = expected_keys[idx];
 			assert!(
@@ -5886,8 +5695,9 @@ mod tests {
 					&sh_shrincs,
 					&pq_sig,
 				),
-				"PQ signature verification failed for mode {:?} key index {}",
+				"PQ signature verification failed for mode {:?} emergency={} key index {}",
 				mode,
+				emergency,
 				idx
 			);
 		}
@@ -5899,7 +5709,7 @@ mod tests {
 		expected_extra_top: &[&[u8]],
 	) {
 		verify_p2mr_witness_for_mode(
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			false,
 			tx,
 			spent,
@@ -6019,13 +5829,13 @@ mod tests {
 		Arc<InMemoryShrincsCounterStore>,
 		Arc<InMemoryShrincsCounterStore>,
 	) {
-		open_connected_pair_with_mode(PqChannelMode::Hybrid, depth)
+		open_connected_pair_with_mode(PqChannelMode::HashstoneTree, depth)
 	}
 
 	#[test]
 	fn two_node_pq_channel_htlcs_revocations_and_cooperative_close() {
 		let (mut alice, mut bob, _, _) = open_connected_pair(3);
-		assert_eq!(alice.channel_crypto_type(), ChannelCryptoType::P2mrHybrid);
+		assert_eq!(alice.channel_crypto_type(), ChannelCryptoType::P2mrHashstoneTree);
 		assert_eq!(alice.funding_gen(), 0);
 		assert_eq!(alice.shrincs_funding_remaining(), Some(7)); // 8 - 1 funding_created sig
 
@@ -6070,9 +5880,13 @@ mod tests {
 		assert_eq!(alice.snapshot.opener_msat, 850_000_000);
 		assert_eq!(alice.snapshot.accepter_msat, 150_000_000);
 
-		// Cooperative close!
+		// Cooperative close via fast MuSig2 leaf!
 		let alice_spk = p2mr_script_pubkey(&[0x01; 32]);
 		let bob_spk = p2mr_script_pubkey(&[0x02; 32]);
+		let na = alice.prepare_closing_nonces().unwrap().unwrap();
+		let nb = bob.prepare_closing_nonces().unwrap().unwrap();
+		alice.receive_remote_closing_nonces(nb).unwrap();
+		bob.receive_remote_closing_nonces(na).unwrap();
 		let close_b = bob.sign_closing_tx(500, alice_spk.clone(), bob_spk.clone()).unwrap();
 		let PqWireMessage::ClosingSigned(close_b) =
 			wire_roundtrip(&PqWireMessage::ClosingSigned(close_b))
@@ -6121,7 +5935,6 @@ mod tests {
 		bob.receive_revoke_and_ack(&raa_ab2).unwrap();
 
 		// --- Scenario 1: Bob broadcasts REVOKED commitment #1 (with active HTLC!) ---
-		// Restore Bob's stored commitment #1 to build the breached tx.
 		let bob_funding_txout = bob.funding_txout().unwrap();
 		bob.latest_local_commitment = Some(bob_revoked_commit1);
 		let dest_a = p2mr_script_pubkey(&[0xa1; 32]);
@@ -6148,7 +5961,6 @@ mod tests {
 			} => {
 				assert_eq!(commitment_number, 1);
 				assert!(p2a_anchor.is_some());
-				// 1 penalty tx for Bob's to_local + 1 penalty tx for the HTLC!
 				assert_eq!(penalty_txs.len(), 2);
 				let secret =
 					alice.revoked_remote_commitments.get(&1).unwrap().per_commitment_secret;
@@ -6162,14 +5974,20 @@ mod tests {
 			other => panic!("expected BreachJustice, got {:?}", other),
 		}
 
-		// --- Scenario 2: Alice force-closes after simulated restore (stateless 5,777 B fallback!) ---
+		// --- Scenario 2: Alice force-closes via emergency PQ leaf after simulated restore (5,777 B stateless fallback!) ---
 		store_a.set_force_stateless(true);
 		assert_eq!(alice.shrincs_funding_remaining(), None);
 		let alice_funding_tree = alice.funding_tree().unwrap();
-		let bundle_a =
-			alice.build_holder_force_close(dest_a.clone(), &empty_preimages, 500, false).unwrap();
+		let bundle_a = alice
+			.build_holder_force_close_with_emergency(
+				dest_a.clone(),
+				&empty_preimages,
+				500,
+				false,
+				true,
+			)
+			.unwrap();
 
-		// Verify Alice's commitment tx is TRUC v3, carries P2A anchor, and contains a 5,777 B stateless sig!
 		assert_eq!(bundle_a.commitment_tx.version, bitcoin::transaction::Version(3));
 		let wit_lens: Vec<usize> =
 			bundle_a.commitment_tx.input[0].witness.iter().map(|w| w.len()).collect();
@@ -6183,14 +6001,23 @@ mod tests {
 		let b_keys = bob.signer.pubkeys().role_keys(PqRole::Funding);
 		let ordered =
 			if alice_funding_tree.local_first { [a_keys, b_keys] } else { [b_keys, a_keys] };
-		verify_p2mr_witness(&bundle_a.commitment_tx, &bob_funding_txout, &ordered, &[]);
+		verify_p2mr_witness_for_mode(
+			PqChannelMode::HashstoneTree,
+			true,
+			&bundle_a.commitment_tx,
+			&bob_funding_txout,
+			&ordered,
+			&[],
+		);
 
-		// Verify Alice's CSV-delayed to_local claim tx!
+		// Verify Alice's CSV-delayed emergency to_local claim tx!
 		let to_local_claim = bundle_a.to_local_claim_tx.expect("to_local claim tx");
 		assert_eq!(to_local_claim.input[0].sequence, Sequence::from_height(144));
 		let vout = to_local_claim.input[0].previous_output.vout as usize;
 		let a_delayed = alice.signer.pubkeys().role_keys(PqRole::DelayedPayment);
-		verify_p2mr_witness(
+		verify_p2mr_witness_for_mode(
+			PqChannelMode::HashstoneTree,
+			true,
 			&to_local_claim,
 			&bundle_a.commitment_tx.output[vout],
 			&[a_delayed],
@@ -6222,26 +6049,13 @@ mod tests {
 	}
 
 	#[test]
-	fn all_hashstone_p521_and_triple_bagged_channel_modes_lifecycle() {
-		for mode in [
-			PqChannelMode::TripleBagged,
-			PqChannelMode::P521Shrincs,
-			PqChannelMode::EccP521,
-			PqChannelMode::PureP521,
-			PqChannelMode::HashstoneTree,
-		] {
+	fn both_two_leaf_tree_modes_lifecycle() {
+		for mode in [PqChannelMode::HashstoneTree, PqChannelMode::P521Tree] {
 			let (mut alice, mut bob, _, _) = open_connected_pair_with_mode(mode, 3);
 			assert_eq!(alice.channel_crypto_type(), mode.to_crypto_type());
+			assert_eq!(alice.shrincs_funding_remaining(), Some(7));
 
-			// HashstoneTree always dual-signs both leaves (consuming leaf 0 on commit 0),
-			// whereas pure ECC/P-521 modes never touch SHRINCS.
-			if !mode.has_shrincs_path() {
-				assert_eq!(alice.shrincs_funding_remaining(), None);
-			} else {
-				assert_eq!(alice.shrincs_funding_remaining(), Some(7));
-			}
-
-			// Route an HTLC, commit, fulfill, commit, and verify cooperative close!
+			// Route an HTLC, commit, fulfill, commit, and verify BOTH fast and emergency closes!
 			let preimage = PaymentPreimage([0xab; 32]);
 			let payment_hash = PaymentHash(*Sha256::hash(&preimage.0).as_byte_array());
 			let hid_a = alice.add_htlc(true, 25_000_000, payment_hash, 500_000).unwrap();
@@ -6269,52 +6083,40 @@ mod tests {
 			let funding_txout = alice.funding_txout().unwrap();
 			let funding_tree = alice.funding_tree().unwrap();
 
-			// For HashstoneTree, exchange closing MuSig2 nonces and verify BOTH fast MuSig2
-			// close AND triple-bagged emergency close (with 564 B unbalanced closing SHRINCS sigs!).
-			if mode == PqChannelMode::HashstoneTree {
-				// 8 - 3 commitments (0, 1, 2) = 5 commitment leaves remaining!
-				assert_eq!(alice.shrincs_funding_remaining(), Some(5));
-				let na = alice.prepare_closing_nonces().unwrap().unwrap();
-				let nb = bob.prepare_closing_nonces().unwrap().unwrap();
-				alice.receive_remote_closing_nonces(nb).unwrap();
-				bob.receive_remote_closing_nonces(na).unwrap();
+			// 8 - 3 commitments (0, 1, 2) = 5 commitment leaves remaining!
+			assert_eq!(alice.shrincs_funding_remaining(), Some(5));
+			let na = alice.prepare_closing_nonces().unwrap().unwrap();
+			let nb = bob.prepare_closing_nonces().unwrap().unwrap();
+			alice.receive_remote_closing_nonces(nb).unwrap();
+			bob.receive_remote_closing_nonces(na).unwrap();
 
-				let close_emerg_b = bob
-					.sign_emergency_closing_tx(500, alice_spk.clone(), bob_spk.clone(), false)
-					.unwrap();
-				assert_eq!(close_emerg_b.emergency_shrincs_sig.len(), 564);
-				let close_emerg_tx = alice
-					.finalize_closing_tx_with_options(
-						alice_spk.clone(),
-						bob_spk.clone(),
-						&close_emerg_b,
-						None,
-						true,
-					)
-					.unwrap();
-				let a_keys = alice.signer.pubkeys().role_keys(PqRole::Funding);
-				let b_keys = bob.signer.pubkeys().role_keys(PqRole::Funding);
-				let ordered =
-					if funding_tree.local_first { [a_keys, b_keys] } else { [b_keys, a_keys] };
-				verify_p2mr_witness_for_mode(
-					mode,
+			let close_emerg_b = bob
+				.sign_emergency_closing_tx(500, alice_spk.clone(), bob_spk.clone(), false)
+				.unwrap();
+			assert_eq!(close_emerg_b.emergency_shrincs_sig.len(), 564);
+			let close_emerg_tx = alice
+				.finalize_closing_tx_with_options(
+					alice_spk.clone(),
+					bob_spk.clone(),
+					&close_emerg_b,
+					None,
 					true,
-					&close_emerg_tx,
-					&funding_txout,
-					&ordered,
-					&[],
-				);
-				// Closing uses the unbalanced right spine, so commitment capacity stays at 5!
-				assert_eq!(alice.shrincs_funding_remaining(), Some(5));
-			} else {
-				let close_b = bob.sign_closing_tx(500, alice_spk.clone(), bob_spk.clone()).unwrap();
-				let close_tx = alice.finalize_closing_tx(alice_spk, bob_spk, &close_b).unwrap();
-				let a_keys = alice.signer.pubkeys().role_keys(PqRole::Funding);
-				let b_keys = bob.signer.pubkeys().role_keys(PqRole::Funding);
-				let ordered =
-					if funding_tree.local_first { [a_keys, b_keys] } else { [b_keys, a_keys] };
-				verify_p2mr_witness_for_mode(mode, false, &close_tx, &funding_txout, &ordered, &[]);
-			}
+				)
+				.unwrap();
+			let a_keys = alice.signer.pubkeys().role_keys(PqRole::Funding);
+			let b_keys = bob.signer.pubkeys().role_keys(PqRole::Funding);
+			let ordered =
+				if funding_tree.local_first { [a_keys, b_keys] } else { [b_keys, a_keys] };
+			verify_p2mr_witness_for_mode(
+				mode,
+				true,
+				&close_emerg_tx,
+				&funding_txout,
+				&ordered,
+				&[],
+			);
+			// Closing uses the unbalanced right spine, so commitment capacity stays at 5!
+			assert_eq!(alice.shrincs_funding_remaining(), Some(5));
 		}
 	}
 
@@ -6398,7 +6200,7 @@ mod tests {
 			(&old_ordered[1].0, &old_ordered[1].1, &old_ordered[1].2),
 		];
 		verify_p2mr_witness_for_mode(
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			false,
 			&splice_tx_a,
 			&old_funding_txout,
@@ -6435,6 +6237,10 @@ mod tests {
 		// Cooperative close on gen-2 funding outpoint succeeds and verifies!
 		let alice_spk = p2mr_script_pubkey(&[0x01; 32]);
 		let bob_spk = p2mr_script_pubkey(&[0x02; 32]);
+		let na2 = alice.prepare_closing_nonces().unwrap().unwrap();
+		let nb2 = bob.prepare_closing_nonces().unwrap().unwrap();
+		alice.receive_remote_closing_nonces(nb2).unwrap();
+		bob.receive_remote_closing_nonces(na2).unwrap();
 		let close_b = bob.sign_closing_tx(500, alice_spk.clone(), bob_spk.clone()).unwrap();
 		let close_tx = alice.finalize_closing_tx(alice_spk, bob_spk, &close_b).unwrap();
 		let g2_txout = alice.funding_txout().unwrap();
@@ -6443,7 +6249,7 @@ mod tests {
 		let g2_b = bob.signer.pubkeys().role_keys(PqRole::Funding);
 		let g2_ordered = if g2_tree.local_first { [g2_a, g2_b] } else { [g2_b, g2_a] };
 		verify_p2mr_witness_for_mode(
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			false,
 			&close_tx,
 			&g2_txout,
@@ -6608,6 +6414,7 @@ mod tests {
 		assert!(peer_b_view.init_features.supports_pq_transport_mlkem());
 		assert!(peer_b_view.init_features.supports_pq_onion_mlkem());
 		assert!(peer_b_view.init_features.supports_p2mr_hashstone_tree());
+		assert!(peer_b_view.init_features.supports_p2mr_p521_tree());
 
 		// 2. Charlie connects to the SAME inbound Bob using classical BOLT 8 (0x00) simultaneously!
 		let mut desc_cb = TestDesc { id: 3, out: Arc::new(Mutex::new(Vec::new())) };
@@ -6753,110 +6560,117 @@ mod tests {
 	}
 
 	#[test]
-	fn hashstone_tree_unilateral_fast_and_triple_bagged_emergency_force_close_with_htlcs() {
-		let (mut alice, mut bob, _, _) =
-			open_connected_pair_with_mode(PqChannelMode::HashstoneTree, 3);
+	fn two_leaf_trees_unilateral_fast_and_emergency_force_close_with_htlcs() {
+		for mode in [PqChannelMode::HashstoneTree, PqChannelMode::P521Tree] {
+			let (mut alice, mut bob, _, _) = open_connected_pair_with_mode(mode, 3);
 
-		// Add an HTLC on commitment #1 so both fast and triple-bagged emergency leaves are dual-signed.
-		let preimage = PaymentPreimage([0x4c; 32]);
-		let payment_hash = PaymentHash(*Sha256::hash(&preimage.0).as_byte_array());
-		alice.add_htlc(true, 45_000_000, payment_hash, 500_000).unwrap();
-		bob.add_htlc(true, 45_000_000, payment_hash, 500_000).unwrap();
+			// Add an HTLC on commitment #1 so both fast and PQ emergency leaves are dual-signed.
+			let preimage = PaymentPreimage([0x4c; 32]);
+			let payment_hash = PaymentHash(*Sha256::hash(&preimage.0).as_byte_array());
+			alice.add_htlc(true, 45_000_000, payment_hash, 500_000).unwrap();
+			bob.add_htlc(true, 45_000_000, payment_hash, 500_000).unwrap();
 
-		let cs_ab = alice.sign_next_remote_commitment().unwrap();
-		let PqWireMessage::CommitmentSigned(cs_ab) =
-			wire_roundtrip(&PqWireMessage::CommitmentSigned(cs_ab))
-		else {
-			unreachable!()
-		};
-		assert_eq!(cs_ab.htlc_signatures.len(), 1);
-		assert_eq!(cs_ab.emergency_htlc_signatures.len(), 1);
-		let raa_ba = bob.receive_commitment_signed(&cs_ab).unwrap();
-		alice.receive_revoke_and_ack(&raa_ba).unwrap();
+			let cs_ab = alice.sign_next_remote_commitment().unwrap();
+			let PqWireMessage::CommitmentSigned(cs_ab) =
+				wire_roundtrip(&PqWireMessage::CommitmentSigned(cs_ab))
+			else {
+				unreachable!()
+			};
+			assert_eq!(cs_ab.htlc_signatures.len(), 1);
+			assert_eq!(cs_ab.emergency_htlc_signatures.len(), 1);
+			let raa_ba = bob.receive_commitment_signed(&cs_ab).unwrap();
+			alice.receive_revoke_and_ack(&raa_ba).unwrap();
 
-		let cs_ba = bob.sign_next_remote_commitment().unwrap();
-		let raa_ab = alice.receive_commitment_signed(&cs_ba).unwrap();
-		bob.receive_revoke_and_ack(&raa_ab).unwrap();
+			let cs_ba = bob.sign_next_remote_commitment().unwrap();
+			let raa_ab = alice.receive_commitment_signed(&cs_ba).unwrap();
+			bob.receive_revoke_and_ack(&raa_ab).unwrap();
 
-		let funding_txout = alice.funding_txout().unwrap();
-		let funding_tree = alice.funding_tree().unwrap();
-		let a_pub = alice.signer.pubkeys().clone();
-		let b_pub = bob.signer.pubkeys().clone();
-		let a_keys = a_pub.role_keys(PqRole::Funding);
-		let b_keys = b_pub.role_keys(PqRole::Funding);
-		let ordered = if funding_tree.local_first { [a_keys, b_keys] } else { [b_keys, a_keys] };
+			let funding_txout = alice.funding_txout().unwrap();
+			let funding_tree = alice.funding_tree().unwrap();
+			let a_pub = alice.signer.pubkeys().clone();
+			let b_pub = bob.signer.pubkeys().clone();
+			let a_keys = a_pub.role_keys(PqRole::Funding);
+			let b_keys = b_pub.role_keys(PqRole::Funding);
+			let ordered =
+				if funding_tree.local_first { [a_keys, b_keys] } else { [b_keys, a_keys] };
 
-		let dest_a = p2mr_script_pubkey(&[0xaa; 32]);
-		let dest_b = p2mr_script_pubkey(&[0xbb; 32]);
-		let empty_preimages = new_hash_map();
+			let dest_a = p2mr_script_pubkey(&[0xaa; 32]);
+			let dest_b = p2mr_script_pubkey(&[0xbb; 32]);
+			let empty_preimages = new_hash_map();
 
-		// 1. Alice unilaterally force-closes via the TRIPLE-BAGGED PQ EMERGENCY leaf!
-		let emerg_bundle = alice
-			.build_holder_force_close_with_emergency(dest_a, &empty_preimages, 500, false, true)
-			.unwrap();
-		verify_p2mr_witness_for_mode(
-			PqChannelMode::HashstoneTree,
-			true,
-			&emerg_bundle.commitment_tx,
-			&funding_txout,
-			&ordered,
-			&[],
-		);
-		// Verify Alice's local emergency funding SHRINCS sig used the 564 B shallow closing leaf!
-		let wit_lens: Vec<usize> =
-			emerg_bundle.commitment_tx.input[0].witness.iter().map(|w| w.len()).collect();
-		assert!(wit_lens.contains(&564), "expected 564 B shallow SHRINCS sig: {:?}", wit_lens);
+			// 1. Alice unilaterally force-closes via the PQ EMERGENCY leaf!
+			let emerg_bundle = alice
+				.build_holder_force_close_with_emergency(dest_a, &empty_preimages, 500, false, true)
+				.unwrap();
+			verify_p2mr_witness_for_mode(
+				mode,
+				true,
+				&emerg_bundle.commitment_tx,
+				&funding_txout,
+				&ordered,
+				&[],
+			);
+			let wit_lens: Vec<usize> =
+				emerg_bundle.commitment_tx.input[0].witness.iter().map(|w| w.len()).collect();
+			assert!(wit_lens.contains(&564), "expected 564 B shallow SHRINCS sig: {:?}", wit_lens);
 
-		// Verify triple-bagged delayed to_local claim tx!
-		let to_local_tx = emerg_bundle.to_local_claim_tx.expect("emergency to_local claim");
-		let to_local_vout = to_local_tx.input[0].previous_output.vout as usize;
-		let a_del = alice.signer.pubkeys().role_keys(PqRole::DelayedPayment);
-		verify_p2mr_witness_for_mode(
-			PqChannelMode::HashstoneTree,
-			true,
-			&to_local_tx,
-			&emerg_bundle.commitment_tx.output[to_local_vout],
-			&[a_del],
-			&[],
-		);
+			// Verify emergency delayed to_local claim tx!
+			let to_local_tx = emerg_bundle.to_local_claim_tx.expect("emergency to_local claim");
+			let to_local_vout = to_local_tx.input[0].previous_output.vout as usize;
+			let a_del = alice.signer.pubkeys().role_keys(PqRole::DelayedPayment);
+			verify_p2mr_witness_for_mode(
+				mode,
+				true,
+				&to_local_tx,
+				&emerg_bundle.commitment_tx.output[to_local_vout],
+				&[a_del],
+				&[],
+			);
 
-		// Verify triple-bagged HTLC-timeout tx using per-commitment depth-8 HTLC SHRINCS keys!
-		assert_eq!(emerg_bundle.htlc_txs.len(), 1);
-		let htlc_tx = &emerg_bundle.htlc_txs[0];
-		let htlc_vout = htlc_tx.input[0].previous_output.vout as usize;
-		let a_htlc_shrincs = alice.signer.per_commitment_htlc_shrincs_pubkey(1, true).unwrap();
-		let b_htlc_shrincs = bob.signer.per_commitment_htlc_shrincs_pubkey(1, false).unwrap();
-		let a_htlc_keys = (
-			&alice.signer.pubkeys().htlc_secp,
-			&alice.signer.pubkeys().htlc_p521,
-			&a_htlc_shrincs,
-		);
-		let b_htlc_keys = (
-			&bob.signer.pubkeys().htlc_secp,
-			&bob.signer.pubkeys().htlc_p521,
-			&b_htlc_shrincs,
-		);
-		verify_p2mr_witness_for_mode(
-			PqChannelMode::HashstoneTree,
-			true,
-			htlc_tx,
-			&emerg_bundle.commitment_tx.output[htlc_vout],
-			&[a_htlc_keys, b_htlc_keys],
-			&[],
-		);
+			// Verify emergency HTLC-timeout tx using per-commitment depth-8 HTLC SHRINCS keys!
+			assert_eq!(emerg_bundle.htlc_txs.len(), 1);
+			let htlc_tx = &emerg_bundle.htlc_txs[0];
+			let htlc_vout = htlc_tx.input[0].previous_output.vout as usize;
+			let a_htlc_shrincs = alice.signer.per_commitment_htlc_shrincs_pubkey(1, true).unwrap();
+			let b_htlc_shrincs = bob.signer.per_commitment_htlc_shrincs_pubkey(1, false).unwrap();
+			let a_htlc_keys = (
+				&alice.signer.pubkeys().htlc_secp,
+				&alice.signer.pubkeys().htlc_p521,
+				&a_htlc_shrincs,
+			);
+			let b_htlc_keys = (
+				&bob.signer.pubkeys().htlc_secp,
+				&bob.signer.pubkeys().htlc_p521,
+				&b_htlc_shrincs,
+			);
+			verify_p2mr_witness_for_mode(
+				mode,
+				true,
+				htlc_tx,
+				&emerg_bundle.commitment_tx.output[htlc_vout],
+				&[a_htlc_keys, b_htlc_keys],
+				&[],
+			);
 
-		// 2. Bob unilaterally force-closes via the FAST MuSig2 leaf!
-		let fast_bundle = bob
-			.build_holder_force_close_with_emergency(dest_b, &empty_preimages, 500, false, false)
-			.unwrap();
-		verify_p2mr_witness_for_mode(
-			PqChannelMode::HashstoneTree,
-			false,
-			&fast_bundle.commitment_tx,
-			&funding_txout,
-			&ordered,
-			&[],
-		);
+			// 2. Bob unilaterally force-closes via the FAST MuSig2 leaf!
+			let fast_bundle = bob
+				.build_holder_force_close_with_emergency(
+					dest_b,
+					&empty_preimages,
+					500,
+					false,
+					false,
+				)
+				.unwrap();
+			verify_p2mr_witness_for_mode(
+				mode,
+				false,
+				&fast_bundle.commitment_tx,
+				&funding_txout,
+				&ordered,
+				&[],
+			);
+		}
 	}
 
 	#[test]

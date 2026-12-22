@@ -674,6 +674,38 @@ pub fn combine_dual_ecc_musig2_partials(
 	Ok((secp_sig, p521_sig.to_vec()))
 }
 
+/// Verifies a peer's P-521-only MuSig2 partial signature for one leaf (used by `P521Tree`).
+pub fn verify_p521_musig2_partial(
+	local_p521: &P521PublicKey, remote_p521: &P521PublicKey,
+	local_nonce: &[u8; P521_MUSIG2_PUBNONCE_SIZE], remote_nonce: &[u8; P521_MUSIG2_PUBNONCE_SIZE],
+	sighash_p521: &[u8; 32], remote_partial: &[u8; P521_MUSIG2_PARTIAL_SIG_SIZE],
+) -> Result<(), ()> {
+	let p521_roster = p521_musig2_roster(local_p521, remote_p521)?;
+	let p521_remote_idx = if remote_p521 < local_p521 { 0 } else { 1 };
+	let p521_nonces =
+		if p521_remote_idx == 0 { [*remote_nonce, *local_nonce] } else { [*local_nonce, *remote_nonce] };
+	p521_roster.verify_share(sighash_p521, &p521_nonces, p521_remote_idx, remote_partial).map_err(|_| ())
+}
+
+/// Combines local and remote P-521 MuSig2 partial signatures into a final aggregated P-521
+/// Schnorr signature valid under `p521_musig2_agg_key` (used by `P521Tree`).
+pub fn combine_p521_musig2_partials(
+	local_p521: &P521PublicKey, remote_p521: &P521PublicKey,
+	local_nonce: &[u8; P521_MUSIG2_PUBNONCE_SIZE], remote_nonce: &[u8; P521_MUSIG2_PUBNONCE_SIZE],
+	sighash_p521: &[u8; 32], local_partial: &[u8; P521_MUSIG2_PARTIAL_SIG_SIZE],
+	remote_partial: &[u8; P521_MUSIG2_PARTIAL_SIG_SIZE],
+) -> Result<Vec<u8>, ()> {
+	let p521_roster = p521_musig2_roster(local_p521, remote_p521)?;
+	let p521_local_first = local_p521 < remote_p521;
+	let (p521_nonces, p521_partials) = if p521_local_first {
+		([*local_nonce, *remote_nonce], [*local_partial, *remote_partial])
+	} else {
+		([*remote_nonce, *local_nonce], [*remote_partial, *local_partial])
+	};
+	let p521_sig = p521_roster.combine(sighash_p521, &p521_nonces, &p521_partials).map_err(|_| ())?;
+	Ok(p521_sig.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

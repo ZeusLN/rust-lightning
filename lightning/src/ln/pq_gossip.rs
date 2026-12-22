@@ -387,25 +387,15 @@ pub struct PqChannelAnnouncement {
 
 fn mode_to_u8(mode: PqChannelMode) -> u8 {
 	match mode {
-		PqChannelMode::Hybrid => 1,
-		PqChannelMode::PureShrincs => 2,
-		PqChannelMode::TripleBagged => 3,
-		PqChannelMode::P521Shrincs => 4,
-		PqChannelMode::EccP521 => 5,
-		PqChannelMode::PureP521 => 6,
 		PqChannelMode::HashstoneTree => 7,
+		PqChannelMode::P521Tree => 8,
 	}
 }
 
 fn mode_from_u8(byte: u8) -> Result<PqChannelMode, DecodeError> {
 	match byte {
-		1 => Ok(PqChannelMode::Hybrid),
-		2 => Ok(PqChannelMode::PureShrincs),
-		3 => Ok(PqChannelMode::TripleBagged),
-		4 => Ok(PqChannelMode::P521Shrincs),
-		5 => Ok(PqChannelMode::EccP521),
-		6 => Ok(PqChannelMode::PureP521),
 		7 => Ok(PqChannelMode::HashstoneTree),
+		8 => Ok(PqChannelMode::P521Tree),
 		_ => Err(DecodeError::InvalidValue),
 	}
 }
@@ -815,9 +805,9 @@ mod tests {
 
 	#[test]
 	fn pq_channel_announcement_verify_roundtrip_and_isolation() {
-		let mut hybrid_feats = ChannelTypeFeatures::empty();
-		hybrid_feats.set_p2mr_hashcover_hybrid_required();
-		let (ann, spk, g1, g2) = make_announcement(PqChannelMode::Hybrid, hybrid_feats);
+		let mut tree_feats = ChannelTypeFeatures::empty();
+		tree_feats.set_p2mr_hashstone_tree_required();
+		let (ann, spk, g1, g2) = make_announcement(PqChannelMode::HashstoneTree, tree_feats);
 
 		// Wire roundtrip.
 		let mut encoded = Vec::new();
@@ -850,11 +840,11 @@ mod tests {
 			Err(PqGossipError::InvalidNodeOrder)
 		);
 
-		// Hashstone TripleBagged channel announcement also verifies end-to-end.
-		let mut triple_feats = ChannelTypeFeatures::empty();
-		triple_feats.set_p2mr_hashstone_triple_required();
-		let (triple_ann, triple_spk, tg1, tg2) =
-			make_announcement(PqChannelMode::TripleBagged, triple_feats);
-		triple_ann.verify(&triple_spk, Some(&tg1.pubkey()), Some(&tg2.pubkey())).unwrap();
+		// Tier 2 P521Tree channel announcement also verifies end-to-end.
+		let mut p521_feats = ChannelTypeFeatures::empty();
+		p521_feats.set_p2mr_p521_tree_required();
+		let (p521_ann, p521_spk, pg1, pg2) =
+			make_announcement(PqChannelMode::P521Tree, p521_feats);
+		p521_ann.verify(&p521_spk, Some(&pg1.pubkey()), Some(&pg2.pubkey())).unwrap();
 	}
 }

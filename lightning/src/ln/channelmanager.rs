@@ -18485,13 +18485,8 @@ pub fn provided_init_features(config: &UserConfig) -> InitFeatures {
 	#[cfg(feature = "pq_channels")]
 	if let Some(policy) = config.channel_handshake_config.pq_channel_policy {
 		if !matches!(policy, crate::types::features::ChannelCryptoPolicy::ClassicalOnly) {
-			features.set_p2mr_hashcover_hybrid_optional();
-			features.set_p2mr_hashcover_shrincs_optional();
-			features.set_p2mr_hashstone_triple_optional();
-			features.set_p2mr_hashstone_p521_shrincs_optional();
-			features.set_p2mr_hashstone_ecc_p521_optional();
-			features.set_p2mr_hashstone_p521_optional();
 			features.set_p2mr_hashstone_tree_optional();
+			features.set_p2mr_p521_tree_optional();
 			features.set_anchor_zero_fee_commitments_optional();
 		}
 	}

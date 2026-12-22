@@ -383,56 +383,27 @@ pub fn verify_pq_signature(
 	sighash_shrincs: &[u8; 32], sig: &PqSignature,
 ) -> bool {
 	match (mode, sig) {
-		(PqChannelMode::Hybrid, PqSignature::Hybrid { secp, shrincs }) => {
+		(PqChannelMode::HashstoneTree, PqSignature::EccP521 { secp, p521 }) => {
 			verify_secp_leg(secp_pk, sighash_secp, secp)
-				&& verify_shrincs_signature(shrincs_pk, sighash_shrincs, shrincs)
+				&& verify_p521_leg(p521_pk, sighash_p521, p521)
 		},
-		(PqChannelMode::PureShrincs, PqSignature::ShrincsOnly(shrincs)) => {
-			verify_shrincs_signature(shrincs_pk, sighash_shrincs, shrincs)
-		},
-		(
-			PqChannelMode::TripleBagged | PqChannelMode::HashstoneTree,
-			PqSignature::TripleBagged { secp, p521, shrincs },
-		) => {
+		(PqChannelMode::HashstoneTree, PqSignature::TripleBagged { secp, p521, shrincs }) => {
 			verify_secp_leg(secp_pk, sighash_secp, secp)
 				&& verify_p521_leg(p521_pk, sighash_p521, p521)
 				&& verify_shrincs_signature(shrincs_pk, sighash_shrincs, shrincs)
 		},
-		(PqChannelMode::P521Shrincs, PqSignature::P521Shrincs { p521, shrincs }) => {
+		(PqChannelMode::P521Tree, PqSignature::P521Only(p521)) => {
+			verify_p521_leg(p521_pk, sighash_p521, p521)
+		},
+		(PqChannelMode::P521Tree, PqSignature::P521Shrincs { p521, shrincs }) => {
 			verify_p521_leg(p521_pk, sighash_p521, p521)
 				&& verify_shrincs_signature(shrincs_pk, sighash_shrincs, shrincs)
-		},
-		(
-			PqChannelMode::EccP521 | PqChannelMode::HashstoneTree,
-			PqSignature::EccP521 { secp, p521 },
-		) => {
-			verify_secp_leg(secp_pk, sighash_secp, secp)
-				&& verify_p521_leg(p521_pk, sighash_p521, p521)
-		},
-		(PqChannelMode::PureP521, PqSignature::P521Only(p521)) => {
-			verify_p521_leg(p521_pk, sighash_p521, p521)
-		},
-		(PqChannelMode::HashstoneTree, PqSignature::ShrincsOnly(shrincs)) => {
-			verify_shrincs_signature(shrincs_pk, sighash_shrincs, shrincs)
 		},
 		_ => false,
 	}
 }
 
-/// Selects which `ClosingBalanced` SHRINCS leaf to sign for a funding transaction spend.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PqFundingLeafKind {
-	/// Exact 1:1 commitment leaf (`leaf_index == commitment_number`) for signing counterparty's
-	/// commitment transaction `commitment_number`.
-	Commitment(u64),
-	/// Shallow unbalanced cooperative-close leaf (`0..16`: `564 B` on attempt 0, `580 B` on 1).
-	Closing(u8),
-	/// First unused shallow closing leaf (`564 B` when unused) for unilateral force-close or
-	/// splice spends, guaranteed never to collide with commitment leaves `0..2^depth`.
-	ForceClose,
-}
-
-/// Signer interface for a Hashcover / Hashstone `0xc0` P2MR channel.
+/// Signer interface for a 2-leaf Hashstone / P-521 `0xc0` P2MR channel.
 pub trait PqChannelSigner: Send + Sync {
 	/// Returns the local party's public keys for all 5 channel roles.
 	fn pubkeys(&self) -> &PqChannelPublicKeys;
@@ -441,7 +412,7 @@ pub trait PqChannelSigner: Send + Sync {
 	fn mode(&self) -> PqChannelMode;
 
 	/// Returns the remaining stateful commitment signatures on the active funding SHRINCS key,
-	/// or `None` if operating in stateless-only mode (including pure ECC/P-521 channels).
+	/// or `None` if operating in stateless-only fallback mode.
 	fn funding_remaining(&self) -> Option<u64>;
 
 	/// Derives the 32-byte per-commitment secret for `commitment_number`.
@@ -452,28 +423,17 @@ pub trait PqChannelSigner: Send + Sync {
 		revocation_hash_from_secret(&self.per_commitment_secret(commitment_number))
 	}
 
-	/// Signs a normal-path P2MR tapscript spend for `role` over
-	/// `(sighash_secp, sighash_p521, sighash_shrincs)`.
+	/// Signs a fast-path P2MR tapscript spend for `role` (`EccP521` for `HashstoneTree`,
+	/// `P521Only` for `P521Tree`).
 	fn sign_p2mr_input(
 		&self, role: PqRole, sighash_secp: &[u8; 32], sighash_p521: &[u8; 32],
 		sighash_shrincs: &[u8; 32], force_stateless: bool,
 	) -> Result<PqSignature, ()>;
 
-	/// Signs a triple-bagged (`secp + P-521 + SHRINCS`) quantum-emergency leaf spend in
-	/// [`PqChannelMode::HashstoneTree`].
+	/// Signs a quantum-emergency leaf spend for `role` (`TripleBagged` for `HashstoneTree`,
+	/// `P521Shrincs` for `P521Tree`).
 	fn sign_p2mr_emergency_input(
 		&self, role: PqRole, sighash_secp: &[u8; 32], sighash_p521: &[u8; 32],
-		sighash_shrincs: &[u8; 32], force_stateless: bool,
-	) -> Result<PqSignature, ()>;
-
-	/// Signs a funding input for any [`PqChannelMode`] using the exact `ClosingBalanced` SHRINCS
-	/// leaf specified by `leaf_kind` (preventing leaf reuse between counterparty commitments,
-	/// cooperative closes, and unilateral force-closes).
-	///
-	/// For [`PqChannelMode::HashstoneTree`], signs only the SHRINCS leg and returns
-	/// `PqSignature::ShrincsOnly` (ECC legs are aggregated via MuSig2).
-	fn sign_funding_p2mr_input(
-		&self, leaf_kind: PqFundingLeafKind, sighash_secp: &[u8; 32], sighash_p521: &[u8; 32],
 		sighash_shrincs: &[u8; 32], force_stateless: bool,
 	) -> Result<PqSignature, ()>;
 
@@ -675,9 +635,9 @@ impl RoleKeypair {
 }
 
 struct PendingDualLeafMusig2 {
-	fast_secp: SecpMusig2SecretNonce,
+	fast_secp: Option<SecpMusig2SecretNonce>,
 	fast_p521: P521Musig2SecretNonce,
-	emerg_secp: SecpMusig2SecretNonce,
+	emerg_secp: Option<SecpMusig2SecretNonce>,
 	emerg_p521: P521Musig2SecretNonce,
 	pub_nonces: DualLeafMusig2Nonces,
 }
@@ -879,39 +839,14 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 
 	fn sign_p2mr_input(
 		&self, role: PqRole, sighash_secp: &[u8; 32], sighash_p521: &[u8; 32],
-		sighash_shrincs: &[u8; 32], force_stateless: bool,
+		_sighash_shrincs: &[u8; 32], _force_stateless: bool,
 	) -> Result<PqSignature, ()> {
-		let kp = self.role_keypair(role);
-		let cap = self.role_capacity(role);
-		let sign_shrincs = || -> Result<Vec<u8>, ()> {
-			let ctr = if force_stateless {
-				None
-			} else {
-				self.counter_store.allocate_counter(&kp.shrincs_pk, cap)?
-			};
-			kp.shrincs.sign(sighash_shrincs, HASHCOVER_SHRINCS_CTX, ctr, None).map_err(|_| ())
-		};
-
 		match self.mode {
-			PqChannelMode::Hybrid => Ok(PqSignature::Hybrid {
-				secp: self.sign_secp_role(role, sighash_secp),
-				shrincs: sign_shrincs()?,
-			}),
-			PqChannelMode::PureShrincs => Ok(PqSignature::ShrincsOnly(sign_shrincs()?)),
-			PqChannelMode::TripleBagged => Ok(PqSignature::TripleBagged {
-				secp: self.sign_secp_role(role, sighash_secp),
-				p521: self.sign_p521_role(role, sighash_p521)?,
-				shrincs: sign_shrincs()?,
-			}),
-			PqChannelMode::P521Shrincs => Ok(PqSignature::P521Shrincs {
-				p521: self.sign_p521_role(role, sighash_p521)?,
-				shrincs: sign_shrincs()?,
-			}),
-			PqChannelMode::EccP521 | PqChannelMode::HashstoneTree => Ok(PqSignature::EccP521 {
+			PqChannelMode::HashstoneTree => Ok(PqSignature::EccP521 {
 				secp: self.sign_secp_role(role, sighash_secp),
 				p521: self.sign_p521_role(role, sighash_p521)?,
 			}),
-			PqChannelMode::PureP521 => {
+			PqChannelMode::P521Tree => {
 				Ok(PqSignature::P521Only(self.sign_p521_role(role, sighash_p521)?))
 			},
 		}
@@ -921,9 +856,6 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 		&self, role: PqRole, sighash_secp: &[u8; 32], sighash_p521: &[u8; 32],
 		sighash_shrincs: &[u8; 32], force_stateless: bool,
 	) -> Result<PqSignature, ()> {
-		if self.mode != PqChannelMode::HashstoneTree {
-			return Err(());
-		}
 		let kp = self.role_keypair(role);
 		let cap = self.role_capacity(role);
 		let ctr = if force_stateless {
@@ -933,52 +865,16 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 		};
 		let shrincs =
 			kp.shrincs.sign(sighash_shrincs, HASHCOVER_SHRINCS_CTX, ctr, None).map_err(|_| ())?;
-		Ok(PqSignature::TripleBagged {
-			secp: self.sign_secp_role(role, sighash_secp),
-			p521: self.sign_p521_role(role, sighash_p521)?,
-			shrincs,
-		})
-	}
-
-	fn sign_funding_p2mr_input(
-		&self, leaf_kind: PqFundingLeafKind, sighash_secp: &[u8; 32], sighash_p521: &[u8; 32],
-		sighash_shrincs: &[u8; 32], force_stateless: bool,
-	) -> Result<PqSignature, ()> {
-		let sign_shrincs = || match leaf_kind {
-			PqFundingLeafKind::Commitment(n) => {
-				self.sign_commitment_funding_shrincs(n, sighash_shrincs, force_stateless)
-			},
-			PqFundingLeafKind::Closing(attempt) => {
-				self.sign_closing_funding_shrincs(attempt, sighash_shrincs, force_stateless)
-			},
-			PqFundingLeafKind::ForceClose => {
-				self.sign_force_close_funding_shrincs(sighash_shrincs, force_stateless)
-			},
-		};
 		match self.mode {
-			PqChannelMode::Hybrid => Ok(PqSignature::Hybrid {
-				secp: self.sign_secp_role(PqRole::Funding, sighash_secp),
-				shrincs: sign_shrincs()?,
+			PqChannelMode::HashstoneTree => Ok(PqSignature::TripleBagged {
+				secp: self.sign_secp_role(role, sighash_secp),
+				p521: self.sign_p521_role(role, sighash_p521)?,
+				shrincs,
 			}),
-			PqChannelMode::PureShrincs | PqChannelMode::HashstoneTree => {
-				Ok(PqSignature::ShrincsOnly(sign_shrincs()?))
-			},
-			PqChannelMode::TripleBagged => Ok(PqSignature::TripleBagged {
-				secp: self.sign_secp_role(PqRole::Funding, sighash_secp),
-				p521: self.sign_p521_role(PqRole::Funding, sighash_p521)?,
-				shrincs: sign_shrincs()?,
+			PqChannelMode::P521Tree => Ok(PqSignature::P521Shrincs {
+				p521: self.sign_p521_role(role, sighash_p521)?,
+				shrincs,
 			}),
-			PqChannelMode::P521Shrincs => Ok(PqSignature::P521Shrincs {
-				p521: self.sign_p521_role(PqRole::Funding, sighash_p521)?,
-				shrincs: sign_shrincs()?,
-			}),
-			PqChannelMode::EccP521 => Ok(PqSignature::EccP521 {
-				secp: self.sign_secp_role(PqRole::Funding, sighash_secp),
-				p521: self.sign_p521_role(PqRole::Funding, sighash_p521)?,
-			}),
-			PqChannelMode::PureP521 => {
-				Ok(PqSignature::P521Only(self.sign_p521_role(PqRole::Funding, sighash_p521)?))
-			},
 		}
 	}
 
@@ -1081,33 +977,22 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 		};
 
 		match (self.mode, emergency) {
-			(PqChannelMode::HashstoneTree, false) | (PqChannelMode::EccP521, _) => {
-				Ok(PqSignature::EccP521 {
-					secp: self.sign_secp_role(PqRole::Htlc, sighash_secp),
-					p521: self.sign_p521_role(PqRole::Htlc, sighash_p521)?,
-				})
-			},
-			(PqChannelMode::HashstoneTree, true) | (PqChannelMode::TripleBagged, _) => {
-				Ok(PqSignature::TripleBagged {
-					secp: self.sign_secp_role(PqRole::Htlc, sighash_secp),
-					p521: self.sign_p521_role(PqRole::Htlc, sighash_p521)?,
-					shrincs: sign_commit_htlc_shrincs()?,
-				})
-			},
-			(PqChannelMode::Hybrid, _) => Ok(PqSignature::Hybrid {
+			(PqChannelMode::HashstoneTree, false) => Ok(PqSignature::EccP521 {
 				secp: self.sign_secp_role(PqRole::Htlc, sighash_secp),
-				shrincs: sign_commit_htlc_shrincs()?,
+				p521: self.sign_p521_role(PqRole::Htlc, sighash_p521)?,
 			}),
-			(PqChannelMode::PureShrincs, _) => {
-				Ok(PqSignature::ShrincsOnly(sign_commit_htlc_shrincs()?))
-			},
-			(PqChannelMode::P521Shrincs, _) => Ok(PqSignature::P521Shrincs {
+			(PqChannelMode::HashstoneTree, true) => Ok(PqSignature::TripleBagged {
+				secp: self.sign_secp_role(PqRole::Htlc, sighash_secp),
 				p521: self.sign_p521_role(PqRole::Htlc, sighash_p521)?,
 				shrincs: sign_commit_htlc_shrincs()?,
 			}),
-			(PqChannelMode::PureP521, _) => {
+			(PqChannelMode::P521Tree, false) => {
 				Ok(PqSignature::P521Only(self.sign_p521_role(PqRole::Htlc, sighash_p521)?))
 			},
+			(PqChannelMode::P521Tree, true) => Ok(PqSignature::P521Shrincs {
+				p521: self.sign_p521_role(PqRole::Htlc, sighash_p521)?,
+				shrincs: sign_commit_htlc_shrincs()?,
+			}),
 		}
 	}
 
@@ -1115,29 +1000,12 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 		&self, remote_secp: &XOnlyPublicKey, remote_p521: &P521PublicKey,
 	) -> Result<(u64, DualLeafMusig2Nonces), ()> {
 		let handle = self.next_musig2_handle.fetch_add(1, Ordering::SeqCst);
-		let secp_roster = SecpMusig2Roster::sorted(self.funding.secp_xonly, *remote_secp)?;
 
-		let rand_fast_secp = fresh_musig2_entropy(
-			&self.channel_seed,
-			self.pubkeys.funding_gen,
-			handle,
-			b"fast-secp",
-			remote_secp,
-			remote_p521,
-		);
 		let rand_fast_p521 = fresh_musig2_entropy(
 			&self.channel_seed,
 			self.pubkeys.funding_gen,
 			handle,
 			b"fast-p521",
-			remote_secp,
-			remote_p521,
-		);
-		let rand_emerg_secp = fresh_musig2_entropy(
-			&self.channel_seed,
-			self.pubkeys.funding_gen,
-			handle,
-			b"emerg-secp",
 			remote_secp,
 			remote_p521,
 		);
@@ -1149,15 +1017,36 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 			remote_secp,
 			remote_p521,
 		);
-
-		let (fast_secp, fast_secp_pub) =
-			secp_roster.preprocess(&self.funding.secp_kp, &rand_fast_secp)?;
 		let (fast_p521, fast_p521_pub) =
 			p521_musig2_preprocess(&self.funding.p521_sk, remote_p521, &rand_fast_p521)?;
-		let (emerg_secp, emerg_secp_pub) =
-			secp_roster.preprocess(&self.funding.secp_kp, &rand_emerg_secp)?;
 		let (emerg_p521, emerg_p521_pub) =
 			p521_musig2_preprocess(&self.funding.p521_sk, remote_p521, &rand_emerg_p521)?;
+
+		let (fast_secp, fast_secp_pub, emerg_secp, emerg_secp_pub) =
+			if self.mode == PqChannelMode::HashstoneTree {
+				let secp_roster = SecpMusig2Roster::sorted(self.funding.secp_xonly, *remote_secp)?;
+				let rand_fast_secp = fresh_musig2_entropy(
+					&self.channel_seed,
+					self.pubkeys.funding_gen,
+					handle,
+					b"fast-secp",
+					remote_secp,
+					remote_p521,
+				);
+				let rand_emerg_secp = fresh_musig2_entropy(
+					&self.channel_seed,
+					self.pubkeys.funding_gen,
+					handle,
+					b"emerg-secp",
+					remote_secp,
+					remote_p521,
+				);
+				let (fs, fsp) = secp_roster.preprocess(&self.funding.secp_kp, &rand_fast_secp)?;
+				let (es, esp) = secp_roster.preprocess(&self.funding.secp_kp, &rand_emerg_secp)?;
+				(Some(fs), fsp, Some(es), esp)
+			} else {
+				(None, [0u8; 66], None, [0u8; 66])
+			};
 
 		let pub_nonces = DualLeafMusig2Nonces {
 			fast: DualEccMusig2PubNonce { secp: fast_secp_pub, p521: fast_p521_pub },
@@ -1178,31 +1067,42 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 		// Remove atomically so secret nonces can NEVER be reused.
 		let pending = self.pending_musig2.lock().unwrap().remove(&nonce_handle).ok_or(())?;
 
-		let secp_roster = SecpMusig2Roster::sorted(self.funding.secp_xonly, *remote_secp)?;
-		let secp_local_first = secp_roster.index_of(&self.funding.secp_xonly) == Some(0);
 		let p521_local_first = self.funding.p521_pk < *remote_p521;
-
-		let order_secp = |local: [u8; 66], remote: [u8; 66]| {
-			if secp_local_first { [local, remote] } else { [remote, local] }
-		};
 		let order_p521 = |local: [u8; 132], remote: [u8; 132]| {
 			if p521_local_first { [local, remote] } else { [remote, local] }
 		};
-
-		let fast_secp_nonces = order_secp(pending.pub_nonces.fast.secp, remote_nonces.fast.secp);
 		let fast_p521_nonces = order_p521(pending.pub_nonces.fast.p521, remote_nonces.fast.p521);
-		let emerg_secp_nonces =
-			order_secp(pending.pub_nonces.emergency.secp, remote_nonces.emergency.secp);
 		let emerg_p521_nonces =
 			order_p521(pending.pub_nonces.emergency.p521, remote_nonces.emergency.p521);
 
-		let fast = DualEccMusig2PartialSig {
-			secp: secp_roster.partial_sign(
+		let (fast_secp_sig, emerg_secp_sig) = if self.mode == PqChannelMode::HashstoneTree {
+			let secp_roster = SecpMusig2Roster::sorted(self.funding.secp_xonly, *remote_secp)?;
+			let secp_local_first = secp_roster.index_of(&self.funding.secp_xonly) == Some(0);
+			let order_secp = |local: [u8; 66], remote: [u8; 66]| {
+				if secp_local_first { [local, remote] } else { [remote, local] }
+			};
+			let fast_secp_nonces = order_secp(pending.pub_nonces.fast.secp, remote_nonces.fast.secp);
+			let emerg_secp_nonces =
+				order_secp(pending.pub_nonces.emergency.secp, remote_nonces.emergency.secp);
+			let fs = secp_roster.partial_sign(
 				&self.funding.secp_kp,
-				pending.fast_secp,
+				pending.fast_secp.ok_or(())?,
 				fast_sh_secp,
 				&fast_secp_nonces,
-			)?,
+			)?;
+			let es = secp_roster.partial_sign(
+				&self.funding.secp_kp,
+				pending.emerg_secp.ok_or(())?,
+				emerg_sh_secp,
+				&emerg_secp_nonces,
+			)?;
+			(fs, es)
+		} else {
+			([0u8; 32], [0u8; 32])
+		};
+
+		let fast = DualEccMusig2PartialSig {
+			secp: fast_secp_sig,
 			p521: p521_musig2_partial_sign(
 				&self.funding.p521_sk,
 				remote_p521,
@@ -1212,12 +1112,7 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 			)?,
 		};
 		let emergency = DualEccMusig2PartialSig {
-			secp: secp_roster.partial_sign(
-				&self.funding.secp_kp,
-				pending.emerg_secp,
-				emerg_sh_secp,
-				&emerg_secp_nonces,
-			)?,
+			secp: emerg_secp_sig,
 			p521: p521_musig2_partial_sign(
 				&self.funding.p521_sk,
 				remote_p521,
@@ -1286,7 +1181,7 @@ mod tests {
 		// Depth 1 = 2 commitment leaves + 16 shallow closing leaves.
 		let mut signer = InMemoryPqChannelSigner::new_with_depth(
 			[0x42u8; 32],
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			1,
 			0,
 			store.clone(),
@@ -1300,13 +1195,13 @@ mod tests {
 		let sh_shrincs = [0x22u8; 32];
 		let (secp_pk, p521_pk, shrincs_pk) = signer.pubkeys().role_keys(PqRole::Funding);
 
-		// Stateful sig #0
+		// Emergency stateful sig #0 (TripleBagged)
 		let sig0 = signer
-			.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+			.sign_p2mr_emergency_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
 			.unwrap();
 		assert!(!sig0.is_stateless());
 		assert!(verify_pq_signature(
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			secp_pk,
 			p521_pk,
 			shrincs_pk,
@@ -1317,13 +1212,13 @@ mod tests {
 		));
 		assert_eq!(signer.funding_remaining(), Some(1));
 
-		// Tampered secp256k1 leg must fail verification (double-bagged hybrid invariant).
+		// Tampered secp256k1 leg must fail verification (triple-bagged invariant).
 		let mut tampered = sig0.clone();
-		if let PqSignature::Hybrid { ref mut secp, .. } = tampered {
+		if let PqSignature::TripleBagged { ref mut secp, .. } = tampered {
 			secp[0] ^= 0xff;
 		}
 		assert!(!verify_pq_signature(
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			secp_pk,
 			p521_pk,
 			shrincs_pk,
@@ -1335,23 +1230,23 @@ mod tests {
 
 		// Stateful sig #1 exhausts commitment capacity.
 		let sig1 = signer
-			.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+			.sign_p2mr_emergency_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
 			.unwrap();
 		assert!(!sig1.is_stateless());
 		assert_eq!(signer.funding_remaining(), Some(0));
 
 		// Sig #2 automatically falls back to stateless (5,777 B) and verifies!
 		let sig2 = signer
-			.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+			.sign_p2mr_emergency_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
 			.unwrap();
 		assert!(sig2.is_stateless());
-		if let PqSignature::Hybrid { ref shrincs, .. } = sig2 {
+		if let PqSignature::TripleBagged { ref shrincs, .. } = sig2 {
 			assert_eq!(shrincs.len(), SHRINCS_STATELESS_SIG_SIZE);
 		} else {
-			panic!("expected hybrid signature");
+			panic!("expected triple-bagged signature");
 		}
 		assert!(verify_pq_signature(
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			secp_pk,
 			p521_pk,
 			shrincs_pk,
@@ -1386,7 +1281,7 @@ mod tests {
 		store.set_force_stateless(true);
 		assert_eq!(signer.funding_remaining(), None);
 		let restored_sig = signer
-			.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+			.sign_p2mr_emergency_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
 			.unwrap();
 		assert!(restored_sig.is_stateless());
 	}
@@ -1395,25 +1290,32 @@ mod tests {
 	fn closing_balanced_sizes_and_pubkeys_roundtrip() {
 		let store = Arc::new(InMemoryShrincsCounterStore::new());
 		let signer =
-			InMemoryPqChannelSigner::new([0x77u8; 32], PqChannelMode::Hybrid, store).unwrap();
+			InMemoryPqChannelSigner::new([0x77u8; 32], PqChannelMode::HashstoneTree, store)
+				.unwrap();
 		assert_eq!(signer.funding_remaining(), Some(256));
 		assert_eq!(signer.pubkeys().funding_shrincs_depth, DEFAULT_SHRINCS_TREE_DEPTH);
 
 		let sh_secp = [0x33u8; 32];
 		let sh_p521 = [0x39u8; 32];
 		let sh_shrincs = [0x44u8; 32];
-		// ClosingBalanced(8) commitment leaves sit at depth 9 (2-byte leaf index: 677 B SHRINCS + 64 B secp = 741 B).
+		// ClosingBalanced(8) commitment leaves sit at depth 9 (677 B SHRINCS + 64 B secp + P521).
 		let sig = signer
-			.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+			.sign_p2mr_emergency_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
 			.unwrap();
 		let wire = sig.to_wire_bytes();
-		assert_eq!(wire.len(), 64 + SHRINCS_STATEFUL_DEPTH8_SIG_SIZE + 17);
-		let decoded = PqSignature::from_wire_bytes(PqChannelMode::Hybrid, &wire, false).unwrap();
+		assert_eq!(
+			wire.len(),
+			64 + crate::ln::chan_utils_p2mr::P521_SIGNATURE_SIZE
+				+ SHRINCS_STATEFUL_DEPTH8_SIG_SIZE
+				+ 17
+		);
+		let decoded =
+			PqSignature::from_wire_bytes(PqChannelMode::HashstoneTree, &wire, false).unwrap();
 		assert_eq!(decoded, sig);
 
 		let (secp_pk, p521_pk, shrincs_pk) = signer.pubkeys().role_keys(PqRole::Funding);
 		assert!(verify_pq_signature(
-			PqChannelMode::Hybrid,
+			PqChannelMode::HashstoneTree,
 			secp_pk,
 			p521_pk,
 			shrincs_pk,
@@ -1436,18 +1338,12 @@ mod tests {
 	}
 
 	#[test]
-	fn signs_and_verifies_all_hashstone_p521_and_triple_bagged_modes() {
+	fn signs_and_verifies_both_two_leaf_tree_modes() {
 		let sh_secp = [0x51u8; 32];
 		let sh_p521 = [0x52u8; 32];
 		let sh_shrincs = [0x53u8; 32];
 
-		for mode in [
-			PqChannelMode::TripleBagged,
-			PqChannelMode::P521Shrincs,
-			PqChannelMode::EccP521,
-			PqChannelMode::PureP521,
-			PqChannelMode::HashstoneTree,
-		] {
+		for mode in [PqChannelMode::HashstoneTree, PqChannelMode::P521Tree] {
 			let store = Arc::new(InMemoryShrincsCounterStore::new());
 			let signer =
 				InMemoryPqChannelSigner::new_with_depth([0x88u8; 32], mode, 2, 0, store).unwrap();
@@ -1458,37 +1354,24 @@ mod tests {
 			let wire = sig.to_wire_bytes();
 			let decoded = PqSignature::from_wire_bytes(mode, &wire, false).unwrap();
 			assert_eq!(decoded, sig);
+			assert_eq!(signer.funding_remaining(), before_rem);
 
 			let (secp_pk, p521_pk, shrincs_pk) = signer.pubkeys().role_keys(PqRole::Funding);
-			assert!(
-				verify_pq_signature(
-					mode,
-					secp_pk,
-					p521_pk,
-					shrincs_pk,
-					&sh_secp,
-					&sh_p521,
-					&sh_shrincs,
-					&decoded,
-				),
-				"mode {:?} failed verification",
-				mode
-			);
-
-			// Pure ECC/P-521 normal sign_p2mr_input does not consume SHRINCS counters directly.
-			if matches!(mode, PqChannelMode::EccP521 | PqChannelMode::PureP521 | PqChannelMode::HashstoneTree) {
-				assert_eq!(signer.funding_remaining(), before_rem);
-			} else {
-				assert_eq!(signer.funding_remaining(), Some(3));
-			}
+			assert!(verify_pq_signature(
+				mode,
+				secp_pk,
+				p521_pk,
+				shrincs_pk,
+				&sh_secp,
+				&sh_p521,
+				&sh_shrincs,
+				&decoded,
+			));
 
 			// Tampering with P-521 leg must reject verification.
 			let mut bad = decoded.clone();
 			match &mut bad {
-				PqSignature::TripleBagged { p521, .. }
-				| PqSignature::P521Shrincs { p521, .. }
-				| PqSignature::EccP521 { p521, .. }
-				| PqSignature::P521Only(p521) => p521[0] ^= 0x80,
+				PqSignature::EccP521 { p521, .. } | PqSignature::P521Only(p521) => p521[0] ^= 0x80,
 				_ => unreachable!(),
 			}
 			assert!(!verify_pq_signature(
@@ -1502,33 +1385,32 @@ mod tests {
 				&bad,
 			));
 
-			// HashstoneTree emergency fallback is now triple-bagged (secp + P-521 + SHRINCS)!
-			if mode == PqChannelMode::HashstoneTree {
-				let emerg = signer
-					.sign_p2mr_emergency_input(
-						PqRole::Funding,
-						&sh_secp,
-						&sh_p521,
-						&sh_shrincs,
-						false,
-					)
-					.unwrap();
-				assert!(matches!(emerg, PqSignature::TripleBagged { .. }));
-				let emerg_wire = emerg.to_wire_bytes();
-				let emerg_dec = PqSignature::from_wire_bytes(mode, &emerg_wire, false).unwrap();
-				assert_eq!(emerg_dec, emerg);
-				assert!(verify_pq_signature(
-					mode,
-					secp_pk,
-					p521_pk,
-					shrincs_pk,
-					&sh_secp,
-					&sh_p521,
-					&sh_shrincs,
-					&emerg_dec,
-				));
-				assert_eq!(signer.funding_remaining(), Some(3));
+			// Emergency leaf: TripleBagged for HashstoneTree, P521Shrincs for P521Tree!
+			let emerg = signer
+				.sign_p2mr_emergency_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+				.unwrap();
+			match mode {
+				PqChannelMode::HashstoneTree => {
+					assert!(matches!(emerg, PqSignature::TripleBagged { .. }))
+				},
+				PqChannelMode::P521Tree => {
+					assert!(matches!(emerg, PqSignature::P521Shrincs { .. }))
+				},
 			}
+			let emerg_wire = emerg.to_wire_bytes();
+			let emerg_dec = PqSignature::from_wire_bytes(mode, &emerg_wire, false).unwrap();
+			assert_eq!(emerg_dec, emerg);
+			assert!(verify_pq_signature(
+				mode,
+				secp_pk,
+				p521_pk,
+				shrincs_pk,
+				&sh_secp,
+				&sh_p521,
+				&sh_shrincs,
+				&emerg_dec,
+			));
+			assert_eq!(signer.funding_remaining(), Some(3));
 		}
 	}
 
