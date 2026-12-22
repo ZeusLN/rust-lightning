@@ -30,6 +30,8 @@ pub mod peer_handler;
 pub mod pq_channel;
 #[cfg(feature = "pq_channels")]
 pub mod pq_gossip;
+#[cfg(feature = "pq_channels")]
+pub mod pq_musig2;
 #[cfg(feature = "pq_p2p")]
 pub mod pq_onion;
 #[cfg(feature = "pq_p2p")]

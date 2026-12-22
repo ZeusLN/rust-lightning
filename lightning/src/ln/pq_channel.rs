@@ -24,17 +24,24 @@ use crate::ln::chan_utils::HTLCOutputInCommitment;
 use crate::ln::chan_utils_p2mr::{
 	build_closing_transaction, build_funding_tree, build_p2mr_claim_transaction,
 	build_truc_commitment_transaction, build_truc_htlc_transaction, build_witness_1of1,
-	build_witness_2of2, p2mr_sighash_p521, p2mr_sighash_secp, p2mr_sighash_shrincs,
-	pq_commitment_obscure_factor, revocation_hash_from_secret, BuiltPqCommitmentTransaction,
-	P2mrLeaf, P521PublicKey, PqChannelMode, PqCommitmentOutputKind, PqCommitmentParams,
-	PqFundingTree, PqSignature, ShrincsPublicKey, P521_PUBLIC_KEY_SIZE, PQ_MAX_WIRE_HTLCS,
-	SHRINCS_PUBLIC_KEY_SIZE,
+	build_witness_2of2, build_witness_funding_musig2_fast, build_witness_funding_musig2_triple,
+	p2mr_sighash_p521, p2mr_sighash_secp, p2mr_sighash_shrincs, pq_commitment_obscure_factor,
+	revocation_hash_from_secret, BuiltPqCommitmentTransaction, P2mrLeaf, P521PublicKey,
+	PqChannelMode, PqCommitmentOutputKind, PqCommitmentParams, PqFundingTree, PqSignature,
+	ShrincsPublicKey, P521_PUBLIC_KEY_SIZE, PQ_MAX_WIRE_HTLCS, SHRINCS_PUBLIC_KEY_SIZE,
 };
 use crate::ln::msgs::{DecodeError, Init, LightningError};
 use crate::ln::peer_handler::CustomMessageHandler;
+use crate::ln::pq_musig2::{
+	combine_dual_ecc_musig2_partials, verify_dual_ecc_musig2_partial, DualLeafMusig2Nonces,
+	DualLeafMusig2PartialSigs,
+};
 use crate::ln::types::ChannelId;
 use crate::ln::wire::{CustomMessageReader, Type as WireType};
-use crate::sign::pq::{verify_pq_signature, PqChannelPublicKeys, PqChannelSigner, PqRole};
+use crate::sign::pq::{
+	verify_pq_signature, verify_shrincs_signature, PqChannelPublicKeys, PqChannelSigner,
+	PqFundingLeafKind, PqRole, MAX_FUNDING_SHRINCS_DEPTH,
+};
 use crate::sync::Mutex;
 use crate::types::features::{
 	ChannelCryptoPolicy, ChannelCryptoType, ChannelTypeFeatures, InitFeatures, NodeFeatures,
@@ -76,6 +83,12 @@ pub const PQ_MSG_UPDATE_FULFILL_HTLC: u16 = 33025;
 pub const PQ_MSG_UPDATE_FAIL_HTLC: u16 = 33027;
 /// Custom message ID for `pq_shutdown` (exchanges closing scriptPubKey + emergency leaf flag).
 pub const PQ_MSG_SHUTDOWN: u16 = 33029;
+/// Custom message ID for `pq_update_noop` (turn-based commitment baton request).
+pub const PQ_MSG_UPDATE_NOOP: u16 = 33031;
+/// Custom message ID for `pq_yield` (turn-based commitment baton handoff).
+pub const PQ_MSG_YIELD: u16 = 33033;
+/// Custom message ID for `pq_channel_reestablish` (reconnect sync + exact signature replay).
+pub const PQ_MSG_CHANNEL_REESTABLISH: u16 = 33035;
 /// Recommended remaining stateful SHRINCS signature threshold below which nodes should
 /// proactively initiate a 0-sat key-rotation splice before stateful trees deplete.
 pub const DEFAULT_SHRINCS_ROTATION_THRESHOLD: u64 = 32;
@@ -95,12 +108,14 @@ pub struct PqOpenChannelMsg {
 	pub dust_limit_satoshis: u64,
 	/// CSV delay the accepter must wait on its `to_local` output.
 	pub to_self_delay: u16,
-	/// Maximum concurrent HTLCs accepted by opener (`<= 44`).
+	/// Maximum concurrent HTLCs accepted by opener (`<= mode.max_accepted_htlcs()`).
 	pub max_accepted_htlcs: u16,
-	/// Opener's 5 hybrid `(XOnlyPublicKey, ShrincsPublicKey)` channel role keys.
+	/// Opener's 5 hybrid `(XOnlyPublicKey, P521PublicKey, ShrincsPublicKey)` role keys.
 	pub pubkeys: PqChannelPublicKeys,
 	/// `SHA256(opener_per_commitment_secret(0))`.
 	pub first_revocation_hash: [u8; 32],
+	/// Opener's per-commitment depth-8 SHRINCS HTLC key for opener's commitment 0.
+	pub first_htlc_shrincs_pubkey: ShrincsPublicKey,
 }
 
 /// Wire payload for `pq_accept_channel` (`33003`).
@@ -114,12 +129,16 @@ pub struct PqAcceptChannelMsg {
 	pub dust_limit_satoshis: u64,
 	/// CSV delay the opener must wait on its `to_local` output.
 	pub to_self_delay: u16,
-	/// Maximum concurrent HTLCs accepted by accepter (`<= 44`).
+	/// Maximum concurrent HTLCs accepted by accepter (`<= mode.max_accepted_htlcs()`).
 	pub max_accepted_htlcs: u16,
-	/// Accepter's 5 hybrid `(XOnlyPublicKey, ShrincsPublicKey)` channel role keys.
+	/// Accepter's 5 hybrid `(XOnlyPublicKey, P521PublicKey, ShrincsPublicKey)` role keys.
 	pub pubkeys: PqChannelPublicKeys,
 	/// `SHA256(accepter_per_commitment_secret(0))`.
 	pub first_revocation_hash: [u8; 32],
+	/// Accepter's per-commitment depth-8 SHRINCS HTLC key for accepter's commitment 0.
+	pub first_htlc_shrincs_pubkey: ShrincsPublicKey,
+	/// Accepter's dual-leaf MuSig2 public nonces for accepter's commitment 0 (`HashstoneTree`).
+	pub first_nonces: Option<DualLeafMusig2Nonces>,
 }
 
 /// Wire payload for `pq_funding_created` (`33005`).
@@ -129,8 +148,16 @@ pub struct PqFundingCreatedMsg {
 	pub channel_id: ChannelId,
 	/// Funding transaction outpoint.
 	pub funding_outpoint: OutPoint,
-	/// Packed PQ funding signature for accepter's commitment 0.
+	/// Packed PQ funding signature for accepter's commitment 0 (single-leaf modes; empty for `HashstoneTree`).
 	pub signature: Vec<u8>,
+	/// Opener's ephemeral MuSig2 signing nonces for accepter's commitment 0 (`HashstoneTree`).
+	pub signer_nonces: Option<DualLeafMusig2Nonces>,
+	/// Opener's dual-leaf MuSig2 partial signatures for accepter's commitment 0 (`HashstoneTree`).
+	pub musig2_partials: Option<DualLeafMusig2PartialSigs>,
+	/// Opener's leaf-0 SHRINCS signature for accepter's commitment 0 emergency leaf (`HashstoneTree`).
+	pub emergency_shrincs_sig: Vec<u8>,
+	/// Opener's dual-leaf MuSig2 public nonces for opener's commitment 0 (`HashstoneTree`).
+	pub next_nonces: Option<DualLeafMusig2Nonces>,
 }
 
 /// Wire payload for `pq_funding_signed` (`33007`).
@@ -138,8 +165,14 @@ pub struct PqFundingCreatedMsg {
 pub struct PqFundingSignedMsg {
 	/// Channel identifier.
 	pub channel_id: ChannelId,
-	/// Packed PQ funding signature for opener's commitment 0.
+	/// Packed PQ funding signature for opener's commitment 0 (single-leaf modes; empty for `HashstoneTree`).
 	pub signature: Vec<u8>,
+	/// Accepter's ephemeral MuSig2 signing nonces for opener's commitment 0 (`HashstoneTree`).
+	pub signer_nonces: Option<DualLeafMusig2Nonces>,
+	/// Accepter's dual-leaf MuSig2 partial signatures for opener's commitment 0 (`HashstoneTree`).
+	pub musig2_partials: Option<DualLeafMusig2PartialSigs>,
+	/// Accepter's leaf-0 SHRINCS signature for opener's commitment 0 emergency leaf (`HashstoneTree`).
+	pub emergency_shrincs_sig: Vec<u8>,
 }
 
 /// Wire payload for `pq_channel_ready` (`33009`).
@@ -149,6 +182,10 @@ pub struct PqChannelReadyMsg {
 	pub channel_id: ChannelId,
 	/// `SHA256(per_commitment_secret(1))`.
 	pub next_revocation_hash: [u8; 32],
+	/// Sender's per-commitment depth-8 SHRINCS HTLC key for sender's commitment 1.
+	pub next_htlc_shrincs_pubkey: ShrincsPublicKey,
+	/// Sender's dual-leaf MuSig2 public nonces for sender's commitment 1 (`HashstoneTree`).
+	pub next_nonces: Option<DualLeafMusig2Nonces>,
 }
 
 /// Wire payload for `pq_commitment_signed` (`33011`).
@@ -156,12 +193,22 @@ pub struct PqChannelReadyMsg {
 pub struct PqCommitmentSignedMsg {
 	/// Channel identifier.
 	pub channel_id: ChannelId,
-	/// Commitment number being signed.
+	/// Commitment number being signed (equals SHRINCS leaf index `commitment_number`).
 	pub commitment_number: u64,
-	/// Packed PQ funding signature (`secp_64 || shrincs` or raw `shrincs`).
+	/// Packed PQ funding signature (single-leaf modes; empty for `HashstoneTree`).
 	pub signature: Vec<u8>,
-	/// Packed PQ HTLC signatures ordered by `(htlc_id)` ascending.
+	/// Sender's ephemeral MuSig2 signing nonces for receiver's commitment `n` (`HashstoneTree`).
+	pub signer_nonces: Option<DualLeafMusig2Nonces>,
+	/// Sender's dual-leaf MuSig2 partial signatures for receiver's commitment `n` (`HashstoneTree`).
+	pub musig2_partials: Option<DualLeafMusig2PartialSigs>,
+	/// Sender's exact leaf-`n` SHRINCS signature for receiver's emergency funding leaf (`HashstoneTree`).
+	pub emergency_shrincs_sig: Vec<u8>,
+	/// Sender's per-commitment depth-8 SHRINCS HTLC key (`for_local = false`) for commitment `n`.
+	pub signer_htlc_shrincs_pubkey: ShrincsPublicKey,
+	/// Packed normal-path PQ HTLC signatures ordered by `htlc_id` ascending.
 	pub htlc_signatures: Vec<(u64, Vec<u8>)>,
+	/// Packed triple-bagged emergency HTLC signatures ordered by `htlc_id` ascending (`HashstoneTree`).
+	pub emergency_htlc_signatures: Vec<(u64, Vec<u8>)>,
 }
 
 /// Wire payload for `pq_revoke_and_ack` (`33013`).
@@ -175,6 +222,10 @@ pub struct PqRevokeAndAckMsg {
 	pub per_commitment_secret: [u8; 32],
 	/// `SHA256(per_commitment_secret(revoked + 2))` for the next commitment.
 	pub next_revocation_hash: [u8; 32],
+	/// Sender's per-commitment depth-8 SHRINCS HTLC key for sender's commitment `revoked + 2`.
+	pub next_htlc_shrincs_pubkey: ShrincsPublicKey,
+	/// Sender's dual-leaf MuSig2 public nonces for sender's commitment `revoked + 2` (`HashstoneTree`).
+	pub next_nonces: Option<DualLeafMusig2Nonces>,
 }
 
 /// Wire payload for `pq_closing_signed` (`33015`).
@@ -184,8 +235,14 @@ pub struct PqClosingSignedMsg {
 	pub channel_id: ChannelId,
 	/// Agreed closing transaction fee in satoshis.
 	pub fee_satoshis: u64,
-	/// Packed PQ funding signature on the closing transaction.
+	/// Unbalanced closing leaf attempt index (`0` = `564 B`, `1` = `580 B`, etc.).
+	pub close_attempt: u8,
+	/// Packed PQ funding signature on the closing tx (single-leaf modes; empty for `HashstoneTree`).
 	pub signature: Vec<u8>,
+	/// Dual-leaf MuSig2 partial signatures on the closing transaction (`HashstoneTree`).
+	pub musig2_partials: Option<DualLeafMusig2PartialSigs>,
+	/// Unbalanced closing leaf SHRINCS signature (`564 B` on attempt 0) for `HashstoneTree`.
+	pub emergency_shrincs_sig: Vec<u8>,
 }
 
 /// Wire payload for `pq_splice_init` (`33017`).
@@ -206,6 +263,10 @@ pub struct PqSpliceInitMsg {
 	pub new_funding_p521: P521PublicKey,
 	/// Initiator's next-generation 48-byte SHRINCS funding pubkey.
 	pub new_funding_shrincs: ShrincsPublicKey,
+	/// Initiator's next-generation `ClosingBalanced` funding tree depth (`1..=20`).
+	pub new_funding_shrincs_depth: u8,
+	/// Initiator's dual-leaf MuSig2 public nonces for spending the old funding outpoint (`HashstoneTree`).
+	pub splice_nonces: Option<DualLeafMusig2Nonces>,
 }
 
 /// Wire payload for `pq_splice_ack` (`33019`).
@@ -221,6 +282,10 @@ pub struct PqSpliceAckMsg {
 	pub new_funding_p521: P521PublicKey,
 	/// Responder's next-generation 48-byte SHRINCS funding pubkey.
 	pub new_funding_shrincs: ShrincsPublicKey,
+	/// Responder's next-generation `ClosingBalanced` funding tree depth (`1..=20`).
+	pub new_funding_shrincs_depth: u8,
+	/// Responder's dual-leaf MuSig2 public nonces for spending the old funding outpoint (`HashstoneTree`).
+	pub splice_nonces: Option<DualLeafMusig2Nonces>,
 }
 
 /// Wire payload for `pq_splice_locked` (`33021`).
@@ -232,8 +297,12 @@ pub struct PqSpliceLockedMsg {
 	pub new_funding_gen: u32,
 	/// New confirmed/broadcast funding outpoint (`vout = 0` on the splice transaction).
 	pub new_funding_outpoint: OutPoint,
-	/// Sender's wire-encoded [`PqSignature`] spending the old funding outpoint into the splice tx.
+	/// Sender's wire-encoded [`PqSignature`] spending the old funding outpoint (single-leaf modes).
 	pub splice_tx_signature: Vec<u8>,
+	/// Sender's dual-leaf MuSig2 partial signatures on the splice transaction (`HashstoneTree`).
+	pub musig2_partials: Option<DualLeafMusig2PartialSigs>,
+	/// Sender's shallow closing-spine SHRINCS signature on the splice transaction (`HashstoneTree`).
+	pub emergency_shrincs_sig: Vec<u8>,
 }
 
 /// Wire payload for `pq_update_add_htlc` (`33023`).
@@ -241,7 +310,7 @@ pub struct PqSpliceLockedMsg {
 pub struct PqUpdateAddHtlcMsg {
 	/// Channel identifier.
 	pub channel_id: ChannelId,
-	/// Monotonic HTLC identifier assigned by the offerer.
+	/// Monotonic HTLC identifier assigned by the offerer (even for opener, odd for accepter).
 	pub htlc_id: u64,
 	/// HTLC amount in millisatoshis.
 	pub amount_msat: u64,
@@ -284,11 +353,49 @@ pub struct PqShutdownMsg {
 	pub scriptpubkey: ScriptBuf,
 	/// Proposed closing transaction fee in satoshis.
 	pub fee_satoshis: u64,
-	/// When true on a `HashstoneTree` channel, close via the SHRINCS quantum-emergency leaf.
+	/// When true on a `HashstoneTree` channel, close via the triple-bagged PQ emergency leaf.
 	pub use_emergency_shrincs: bool,
+	/// Sender's dual-leaf MuSig2 public nonces for cooperative close (`HashstoneTree`).
+	pub closing_nonces: Option<DualLeafMusig2Nonces>,
 }
 
-/// Envelope over all experimental PQ channel wire messages (`33001..=33029`).
+/// Wire payload for `pq_update_noop` (`33031`), requesting the turn baton from a peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqUpdateNoopMsg {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+}
+
+/// Wire payload for `pq_yield` (`33033`), passing the turn baton to the peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqYieldMsg {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+}
+
+/// Wire payload for `pq_channel_reestablish` (`33035`), synchronizing commitment indices,
+/// turn state, and replaying cached signatures on reconnect without re-signing SHRINCS leaves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqChannelReestablishMsg {
+	/// Channel identifier.
+	pub channel_id: ChannelId,
+	/// Next local commitment number the sender expects to receive.
+	pub next_commitment_number: u64,
+	/// Next counterparty revocation number the sender expects to receive.
+	pub next_revocation_number: u64,
+	/// True if the sender's last turn (`Signed`, `Revoked`, or `Answered`) was interrupted mid-flight.
+	pub turn_unfinished: bool,
+	/// Last `per_commitment_secret` the sender received from the counterparty (zeroed if none).
+	pub your_last_per_commitment_secret: [u8; 32],
+	/// Sender's current revocation hash for `next_commitment_number`.
+	pub my_current_revocation_hash: [u8; 32],
+	/// Sender's per-commitment HTLC SHRINCS pubkey for `next_commitment_number`.
+	pub my_current_htlc_shrincs_pubkey: ShrincsPublicKey,
+	/// Sender's dual-leaf MuSig2 public nonces for `next_commitment_number` (`HashstoneTree`).
+	pub my_next_nonces: Option<DualLeafMusig2Nonces>,
+}
+
+/// Envelope over all experimental PQ channel wire messages (`33001..=33035`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PqWireMessage {
 	/// `pq_open_channel` (`33001`).
@@ -321,6 +428,12 @@ pub enum PqWireMessage {
 	UpdateFailHtlc(PqUpdateFailHtlcMsg),
 	/// `pq_shutdown` (`33029`).
 	Shutdown(PqShutdownMsg),
+	/// `pq_update_noop` (`33031`).
+	UpdateNoop(PqUpdateNoopMsg),
+	/// `pq_yield` (`33033`).
+	Yield(PqYieldMsg),
+	/// `pq_channel_reestablish` (`33035`).
+	ChannelReestablish(PqChannelReestablishMsg),
 }
 
 fn write_bytes_u16<W: Writer>(w: &mut W, data: &[u8]) -> Result<(), crate::io::Error> {
@@ -336,6 +449,52 @@ fn read_bytes_u16<R: crate::io::Read>(r: &mut R) -> Result<Vec<u8>, DecodeError>
 	Ok(buf)
 }
 
+fn write_opt_nonces<W: Writer>(
+	w: &mut W, opt: &Option<DualLeafMusig2Nonces>,
+) -> Result<(), crate::io::Error> {
+	match opt {
+		Some(n) => {
+			1u8.write(w)?;
+			n.write(w)
+		},
+		None => 0u8.write(w),
+	}
+}
+
+fn read_opt_nonces<R: crate::io::Read>(
+	r: &mut R,
+) -> Result<Option<DualLeafMusig2Nonces>, DecodeError> {
+	let tag: u8 = Readable::read(r)?;
+	match tag {
+		0 => Ok(None),
+		1 => Ok(Some(Readable::read(r)?)),
+		_ => Err(DecodeError::InvalidValue),
+	}
+}
+
+fn write_opt_partials<W: Writer>(
+	w: &mut W, opt: &Option<DualLeafMusig2PartialSigs>,
+) -> Result<(), crate::io::Error> {
+	match opt {
+		Some(p) => {
+			1u8.write(w)?;
+			p.write(w)
+		},
+		None => 0u8.write(w),
+	}
+}
+
+fn read_opt_partials<R: crate::io::Read>(
+	r: &mut R,
+) -> Result<Option<DualLeafMusig2PartialSigs>, DecodeError> {
+	let tag: u8 = Readable::read(r)?;
+	match tag {
+		0 => Ok(None),
+		1 => Ok(Some(Readable::read(r)?)),
+		_ => Err(DecodeError::InvalidValue),
+	}
+}
+
 impl Writeable for PqWireMessage {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), crate::io::Error> {
 		match self {
@@ -349,6 +508,7 @@ impl Writeable for PqWireMessage {
 				m.max_accepted_htlcs.write(w)?;
 				m.pubkeys.write(w)?;
 				w.write_all(&m.first_revocation_hash)?;
+				w.write_all(&m.first_htlc_shrincs_pubkey)?;
 			},
 			PqWireMessage::AcceptChannel(m) => {
 				m.channel_id.write(w)?;
@@ -358,25 +518,40 @@ impl Writeable for PqWireMessage {
 				m.max_accepted_htlcs.write(w)?;
 				m.pubkeys.write(w)?;
 				w.write_all(&m.first_revocation_hash)?;
+				w.write_all(&m.first_htlc_shrincs_pubkey)?;
+				write_opt_nonces(w, &m.first_nonces)?;
 			},
 			PqWireMessage::FundingCreated(m) => {
 				m.channel_id.write(w)?;
 				m.funding_outpoint.txid.write(w)?;
 				m.funding_outpoint.vout.write(w)?;
 				write_bytes_u16(w, &m.signature)?;
+				write_opt_nonces(w, &m.signer_nonces)?;
+				write_opt_partials(w, &m.musig2_partials)?;
+				write_bytes_u16(w, &m.emergency_shrincs_sig)?;
+				write_opt_nonces(w, &m.next_nonces)?;
 			},
 			PqWireMessage::FundingSigned(m) => {
 				m.channel_id.write(w)?;
 				write_bytes_u16(w, &m.signature)?;
+				write_opt_nonces(w, &m.signer_nonces)?;
+				write_opt_partials(w, &m.musig2_partials)?;
+				write_bytes_u16(w, &m.emergency_shrincs_sig)?;
 			},
 			PqWireMessage::ChannelReady(m) => {
 				m.channel_id.write(w)?;
 				w.write_all(&m.next_revocation_hash)?;
+				w.write_all(&m.next_htlc_shrincs_pubkey)?;
+				write_opt_nonces(w, &m.next_nonces)?;
 			},
 			PqWireMessage::CommitmentSigned(m) => {
 				m.channel_id.write(w)?;
 				m.commitment_number.write(w)?;
 				write_bytes_u16(w, &m.signature)?;
+				write_opt_nonces(w, &m.signer_nonces)?;
+				write_opt_partials(w, &m.musig2_partials)?;
+				write_bytes_u16(w, &m.emergency_shrincs_sig)?;
+				w.write_all(&m.signer_htlc_shrincs_pubkey)?;
 				let count: u16 = m
 					.htlc_signatures
 					.len()
@@ -387,17 +562,32 @@ impl Writeable for PqWireMessage {
 					hid.write(w)?;
 					write_bytes_u16(w, sig)?;
 				}
+				let ecount: u16 = m
+					.emergency_htlc_signatures
+					.len()
+					.try_into()
+					.map_err(|_| crate::io::ErrorKind::InvalidInput)?;
+				ecount.write(w)?;
+				for (hid, sig) in &m.emergency_htlc_signatures {
+					hid.write(w)?;
+					write_bytes_u16(w, sig)?;
+				}
 			},
 			PqWireMessage::RevokeAndAck(m) => {
 				m.channel_id.write(w)?;
 				m.revoked_commitment_number.write(w)?;
 				w.write_all(&m.per_commitment_secret)?;
 				w.write_all(&m.next_revocation_hash)?;
+				w.write_all(&m.next_htlc_shrincs_pubkey)?;
+				write_opt_nonces(w, &m.next_nonces)?;
 			},
 			PqWireMessage::ClosingSigned(m) => {
 				m.channel_id.write(w)?;
 				m.fee_satoshis.write(w)?;
+				m.close_attempt.write(w)?;
 				write_bytes_u16(w, &m.signature)?;
+				write_opt_partials(w, &m.musig2_partials)?;
+				write_bytes_u16(w, &m.emergency_shrincs_sig)?;
 			},
 			PqWireMessage::SpliceInit(m) => {
 				m.channel_id.write(w)?;
@@ -407,6 +597,8 @@ impl Writeable for PqWireMessage {
 				m.new_funding_secp.serialize().write(w)?;
 				w.write_all(&m.new_funding_p521)?;
 				w.write_all(&m.new_funding_shrincs)?;
+				m.new_funding_shrincs_depth.write(w)?;
+				write_opt_nonces(w, &m.splice_nonces)?;
 			},
 			PqWireMessage::SpliceAck(m) => {
 				m.channel_id.write(w)?;
@@ -414,6 +606,8 @@ impl Writeable for PqWireMessage {
 				m.new_funding_secp.serialize().write(w)?;
 				w.write_all(&m.new_funding_p521)?;
 				w.write_all(&m.new_funding_shrincs)?;
+				m.new_funding_shrincs_depth.write(w)?;
+				write_opt_nonces(w, &m.splice_nonces)?;
 			},
 			PqWireMessage::SpliceLocked(m) => {
 				m.channel_id.write(w)?;
@@ -421,6 +615,8 @@ impl Writeable for PqWireMessage {
 				m.new_funding_outpoint.txid.write(w)?;
 				m.new_funding_outpoint.vout.write(w)?;
 				write_bytes_u16(w, &m.splice_tx_signature)?;
+				write_opt_partials(w, &m.musig2_partials)?;
+				write_bytes_u16(w, &m.emergency_shrincs_sig)?;
 			},
 			PqWireMessage::UpdateAddHtlc(m) => {
 				m.channel_id.write(w)?;
@@ -445,6 +641,23 @@ impl Writeable for PqWireMessage {
 				write_bytes_u16(w, m.scriptpubkey.as_bytes())?;
 				m.fee_satoshis.write(w)?;
 				(m.use_emergency_shrincs as u8).write(w)?;
+				write_opt_nonces(w, &m.closing_nonces)?;
+			},
+			PqWireMessage::UpdateNoop(m) => {
+				m.channel_id.write(w)?;
+			},
+			PqWireMessage::Yield(m) => {
+				m.channel_id.write(w)?;
+			},
+			PqWireMessage::ChannelReestablish(m) => {
+				m.channel_id.write(w)?;
+				m.next_commitment_number.write(w)?;
+				m.next_revocation_number.write(w)?;
+				(m.turn_unfinished as u8).write(w)?;
+				w.write_all(&m.your_last_per_commitment_secret)?;
+				w.write_all(&m.my_current_revocation_hash)?;
+				w.write_all(&m.my_current_htlc_shrincs_pubkey)?;
+				write_opt_nonces(w, &m.my_next_nonces)?;
 			},
 		}
 		Ok(())
@@ -469,6 +682,9 @@ impl WireType for PqWireMessage {
 			PqWireMessage::UpdateFulfillHtlc(_) => PQ_MSG_UPDATE_FULFILL_HTLC,
 			PqWireMessage::UpdateFailHtlc(_) => PQ_MSG_UPDATE_FAIL_HTLC,
 			PqWireMessage::Shutdown(_) => PQ_MSG_SHUTDOWN,
+			PqWireMessage::UpdateNoop(_) => PQ_MSG_UPDATE_NOOP,
+			PqWireMessage::Yield(_) => PQ_MSG_YIELD,
+			PqWireMessage::ChannelReestablish(_) => PQ_MSG_CHANNEL_REESTABLISH,
 		}
 	}
 }
@@ -483,6 +699,11 @@ impl PqWireMessage {
 			r.read_exact(&mut h)?;
 			Ok(h)
 		};
+		let read_shrincs = |r: &mut R| -> Result<ShrincsPublicKey, DecodeError> {
+			let mut k = [0u8; SHRINCS_PUBLIC_KEY_SIZE];
+			r.read_exact(&mut k)?;
+			Ok(k)
+		};
 		let msg = match message_type {
 			PQ_MSG_OPEN_CHANNEL => {
 				let channel_id = Readable::read(r)?;
@@ -494,6 +715,7 @@ impl PqWireMessage {
 				let max_accepted_htlcs = Readable::read(r)?;
 				let pubkeys = Readable::read(r)?;
 				let first_revocation_hash = read_hash(r)?;
+				let first_htlc_shrincs_pubkey = read_shrincs(r)?;
 				PqWireMessage::OpenChannel(PqOpenChannelMsg {
 					channel_id,
 					channel_type,
@@ -504,6 +726,7 @@ impl PqWireMessage {
 					max_accepted_htlcs,
 					pubkeys,
 					first_revocation_hash,
+					first_htlc_shrincs_pubkey,
 				})
 			},
 			PQ_MSG_ACCEPT_CHANNEL => {
@@ -514,6 +737,8 @@ impl PqWireMessage {
 				let max_accepted_htlcs = Readable::read(r)?;
 				let pubkeys = Readable::read(r)?;
 				let first_revocation_hash = read_hash(r)?;
+				let first_htlc_shrincs_pubkey = read_shrincs(r)?;
+				let first_nonces = read_opt_nonces(r)?;
 				PqWireMessage::AcceptChannel(PqAcceptChannelMsg {
 					channel_id,
 					channel_type,
@@ -522,6 +747,8 @@ impl PqWireMessage {
 					max_accepted_htlcs,
 					pubkeys,
 					first_revocation_hash,
+					first_htlc_shrincs_pubkey,
+					first_nonces,
 				})
 			},
 			PQ_MSG_FUNDING_CREATED => {
@@ -529,26 +756,54 @@ impl PqWireMessage {
 				let txid: Txid = Readable::read(r)?;
 				let vout: u32 = Readable::read(r)?;
 				let signature = read_bytes_u16(r)?;
+				let signer_nonces = read_opt_nonces(r)?;
+				let musig2_partials = read_opt_partials(r)?;
+				let emergency_shrincs_sig = read_bytes_u16(r)?;
+				let next_nonces = read_opt_nonces(r)?;
 				PqWireMessage::FundingCreated(PqFundingCreatedMsg {
 					channel_id,
 					funding_outpoint: OutPoint { txid, vout },
 					signature,
+					signer_nonces,
+					musig2_partials,
+					emergency_shrincs_sig,
+					next_nonces,
 				})
 			},
 			PQ_MSG_FUNDING_SIGNED => {
 				let channel_id = Readable::read(r)?;
 				let signature = read_bytes_u16(r)?;
-				PqWireMessage::FundingSigned(PqFundingSignedMsg { channel_id, signature })
+				let signer_nonces = read_opt_nonces(r)?;
+				let musig2_partials = read_opt_partials(r)?;
+				let emergency_shrincs_sig = read_bytes_u16(r)?;
+				PqWireMessage::FundingSigned(PqFundingSignedMsg {
+					channel_id,
+					signature,
+					signer_nonces,
+					musig2_partials,
+					emergency_shrincs_sig,
+				})
 			},
 			PQ_MSG_CHANNEL_READY => {
 				let channel_id = Readable::read(r)?;
 				let next_revocation_hash = read_hash(r)?;
-				PqWireMessage::ChannelReady(PqChannelReadyMsg { channel_id, next_revocation_hash })
+				let next_htlc_shrincs_pubkey = read_shrincs(r)?;
+				let next_nonces = read_opt_nonces(r)?;
+				PqWireMessage::ChannelReady(PqChannelReadyMsg {
+					channel_id,
+					next_revocation_hash,
+					next_htlc_shrincs_pubkey,
+					next_nonces,
+				})
 			},
 			PQ_MSG_COMMITMENT_SIGNED => {
 				let channel_id = Readable::read(r)?;
 				let commitment_number = Readable::read(r)?;
 				let signature = read_bytes_u16(r)?;
+				let signer_nonces = read_opt_nonces(r)?;
+				let musig2_partials = read_opt_partials(r)?;
+				let emergency_shrincs_sig = read_bytes_u16(r)?;
+				let signer_htlc_shrincs_pubkey = read_shrincs(r)?;
 				let count: u16 = Readable::read(r)?;
 				if count > PQ_MAX_WIRE_HTLCS * 2 {
 					return Err(DecodeError::InvalidValue);
@@ -559,11 +814,26 @@ impl PqWireMessage {
 					let sig = read_bytes_u16(r)?;
 					htlc_signatures.push((hid, sig));
 				}
+				let ecount: u16 = Readable::read(r)?;
+				if ecount > PQ_MAX_WIRE_HTLCS * 2 {
+					return Err(DecodeError::InvalidValue);
+				}
+				let mut emergency_htlc_signatures = Vec::with_capacity(ecount as usize);
+				for _ in 0..ecount {
+					let hid = Readable::read(r)?;
+					let sig = read_bytes_u16(r)?;
+					emergency_htlc_signatures.push((hid, sig));
+				}
 				PqWireMessage::CommitmentSigned(PqCommitmentSignedMsg {
 					channel_id,
 					commitment_number,
 					signature,
+					signer_nonces,
+					musig2_partials,
+					emergency_shrincs_sig,
+					signer_htlc_shrincs_pubkey,
 					htlc_signatures,
+					emergency_htlc_signatures,
 				})
 			},
 			PQ_MSG_REVOKE_AND_ACK => {
@@ -571,21 +841,31 @@ impl PqWireMessage {
 				let revoked_commitment_number = Readable::read(r)?;
 				let per_commitment_secret = read_hash(r)?;
 				let next_revocation_hash = read_hash(r)?;
+				let next_htlc_shrincs_pubkey = read_shrincs(r)?;
+				let next_nonces = read_opt_nonces(r)?;
 				PqWireMessage::RevokeAndAck(PqRevokeAndAckMsg {
 					channel_id,
 					revoked_commitment_number,
 					per_commitment_secret,
 					next_revocation_hash,
+					next_htlc_shrincs_pubkey,
+					next_nonces,
 				})
 			},
 			PQ_MSG_CLOSING_SIGNED => {
 				let channel_id = Readable::read(r)?;
 				let fee_satoshis = Readable::read(r)?;
+				let close_attempt = Readable::read(r)?;
 				let signature = read_bytes_u16(r)?;
+				let musig2_partials = read_opt_partials(r)?;
+				let emergency_shrincs_sig = read_bytes_u16(r)?;
 				PqWireMessage::ClosingSigned(PqClosingSignedMsg {
 					channel_id,
 					fee_satoshis,
+					close_attempt,
 					signature,
+					musig2_partials,
+					emergency_shrincs_sig,
 				})
 			},
 			PQ_MSG_SPLICE_INIT => {
@@ -600,8 +880,14 @@ impl PqWireMessage {
 					XOnlyPublicKey::from_slice(&secp_bytes).map_err(|_| DecodeError::InvalidValue)?;
 				let mut new_funding_p521 = [0u8; P521_PUBLIC_KEY_SIZE];
 				r.read_exact(&mut new_funding_p521)?;
-				let mut new_funding_shrincs = [0u8; SHRINCS_PUBLIC_KEY_SIZE];
-				r.read_exact(&mut new_funding_shrincs)?;
+				let new_funding_shrincs = read_shrincs(r)?;
+				let new_funding_shrincs_depth: u8 = Readable::read(r)?;
+				if new_funding_shrincs_depth == 0
+					|| new_funding_shrincs_depth > MAX_FUNDING_SHRINCS_DEPTH
+				{
+					return Err(DecodeError::InvalidValue);
+				}
+				let splice_nonces = read_opt_nonces(r)?;
 				PqWireMessage::SpliceInit(PqSpliceInitMsg {
 					channel_id,
 					new_funding_gen,
@@ -610,6 +896,8 @@ impl PqWireMessage {
 					new_funding_secp,
 					new_funding_p521,
 					new_funding_shrincs,
+					new_funding_shrincs_depth,
+					splice_nonces,
 				})
 			},
 			PQ_MSG_SPLICE_ACK => {
@@ -620,14 +908,22 @@ impl PqWireMessage {
 					XOnlyPublicKey::from_slice(&secp_bytes).map_err(|_| DecodeError::InvalidValue)?;
 				let mut new_funding_p521 = [0u8; P521_PUBLIC_KEY_SIZE];
 				r.read_exact(&mut new_funding_p521)?;
-				let mut new_funding_shrincs = [0u8; SHRINCS_PUBLIC_KEY_SIZE];
-				r.read_exact(&mut new_funding_shrincs)?;
+				let new_funding_shrincs = read_shrincs(r)?;
+				let new_funding_shrincs_depth: u8 = Readable::read(r)?;
+				if new_funding_shrincs_depth == 0
+					|| new_funding_shrincs_depth > MAX_FUNDING_SHRINCS_DEPTH
+				{
+					return Err(DecodeError::InvalidValue);
+				}
+				let splice_nonces = read_opt_nonces(r)?;
 				PqWireMessage::SpliceAck(PqSpliceAckMsg {
 					channel_id,
 					new_funding_gen,
 					new_funding_secp,
 					new_funding_p521,
 					new_funding_shrincs,
+					new_funding_shrincs_depth,
+					splice_nonces,
 				})
 			},
 			PQ_MSG_SPLICE_LOCKED => {
@@ -636,11 +932,15 @@ impl PqWireMessage {
 				let txid: Txid = Readable::read(r)?;
 				let vout: u32 = Readable::read(r)?;
 				let splice_tx_signature = read_bytes_u16(r)?;
+				let musig2_partials = read_opt_partials(r)?;
+				let emergency_shrincs_sig = read_bytes_u16(r)?;
 				PqWireMessage::SpliceLocked(PqSpliceLockedMsg {
 					channel_id,
 					new_funding_gen,
 					new_funding_outpoint: OutPoint { txid, vout },
 					splice_tx_signature,
+					musig2_partials,
+					emergency_shrincs_sig,
 				})
 			},
 			PQ_MSG_UPDATE_ADD_HTLC => {
@@ -687,11 +987,44 @@ impl PqWireMessage {
 				if emergency_byte > 1 {
 					return Err(DecodeError::InvalidValue);
 				}
+				let closing_nonces = read_opt_nonces(r)?;
 				PqWireMessage::Shutdown(PqShutdownMsg {
 					channel_id,
 					scriptpubkey,
 					fee_satoshis,
 					use_emergency_shrincs: emergency_byte == 1,
+					closing_nonces,
+				})
+			},
+			PQ_MSG_UPDATE_NOOP => {
+				let channel_id = Readable::read(r)?;
+				PqWireMessage::UpdateNoop(PqUpdateNoopMsg { channel_id })
+			},
+			PQ_MSG_YIELD => {
+				let channel_id = Readable::read(r)?;
+				PqWireMessage::Yield(PqYieldMsg { channel_id })
+			},
+			PQ_MSG_CHANNEL_REESTABLISH => {
+				let channel_id = Readable::read(r)?;
+				let next_commitment_number = Readable::read(r)?;
+				let next_revocation_number = Readable::read(r)?;
+				let turn_byte: u8 = Readable::read(r)?;
+				if turn_byte > 1 {
+					return Err(DecodeError::InvalidValue);
+				}
+				let your_last_per_commitment_secret = read_hash(r)?;
+				let my_current_revocation_hash = read_hash(r)?;
+				let my_current_htlc_shrincs_pubkey = read_shrincs(r)?;
+				let my_next_nonces = read_opt_nonces(r)?;
+				PqWireMessage::ChannelReestablish(PqChannelReestablishMsg {
+					channel_id,
+					next_commitment_number,
+					next_revocation_number,
+					turn_unfinished: turn_byte == 1,
+					your_last_per_commitment_secret,
+					my_current_revocation_hash,
+					my_current_htlc_shrincs_pubkey,
+					my_next_nonces,
 				})
 			},
 			_ => return Ok(None),
@@ -781,6 +1114,59 @@ impl PqCommitmentSnapshot {
 	}
 }
 
+/// Turn-based simplified commitment state (Delving Bitcoin #3575 / Rusty Russell).
+///
+/// Exactly one peer holds the baton at any time (`HoldIdle` -> `Building` -> `Signed` -> `Revoked`)
+/// while the other follows (`WaitIdle` -> `Following` -> `Answered`), guaranteeing strict 1:1
+/// `commitment_number == SHRINCS leaf_index` with zero concurrent commitment races.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PqTurnState {
+	/// We hold the turn baton and have no un-signed updates staged.
+	HoldIdle,
+	/// We hold the turn baton and have staged one or more updates not yet committed.
+	Building,
+	/// We sent `pq_commitment_signed` and are awaiting counterparty's `pq_revoke_and_ack`.
+	Signed,
+	/// We received counterparty's `pq_revoke_and_ack` and are awaiting their counter `pq_commitment_signed`.
+	Revoked,
+	/// Counterparty holds the turn baton and the channel is quiescent.
+	WaitIdle,
+	/// Counterparty is staging updates before `pq_commitment_signed`.
+	Following,
+	/// We answered counterparty's `pq_commitment_signed` with `pq_revoke_and_ack` + counter
+	/// `pq_commitment_signed` and are awaiting counterparty's `pq_revoke_and_ack`.
+	Answered,
+}
+
+impl PqTurnState {
+	/// Returns true if we currently hold the baton and may stage new updates.
+	pub fn holds_turn(self) -> bool {
+		matches!(self, PqTurnState::HoldIdle | PqTurnState::Building)
+	}
+
+	/// Returns true if a commitment turn is currently mid-flight (needs replay on reconnect).
+	pub fn is_unfinished(self) -> bool {
+		matches!(self, PqTurnState::Signed | PqTurnState::Revoked | PqTurnState::Answered)
+	}
+}
+
+/// Combined dual-leaf MuSig2 + remote SHRINCS funding witness material for a
+/// [`PqChannelMode::HashstoneTree`] local commitment, ready for immediate unilateral broadcast
+/// via either the fast ECC leaf or the triple-bagged PQ emergency leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredMusig2FundingSigs {
+	/// Aggregated 64-byte secp256k1 BIP 340 Schnorr signature for the fast funding leaf.
+	pub fast_secp_sig: [u8; 64],
+	/// Aggregated P-521 Schnorr signature for the fast funding leaf.
+	pub fast_p521_sig: Vec<u8>,
+	/// Aggregated 64-byte secp256k1 BIP 340 Schnorr signature for the triple-bagged emergency leaf.
+	pub emergency_secp_sig: [u8; 64],
+	/// Aggregated P-521 Schnorr signature for the triple-bagged emergency leaf.
+	pub emergency_p521_sig: Vec<u8>,
+	/// Counterparty's verified exact-leaf SHRINCS funding signature for the emergency leaf.
+	pub remote_emergency_shrincs_sig: Vec<u8>,
+}
+
 /// Stored local commitment signed by the counterparty, ready for emergency unilateral broadcast.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredLocalCommitment {
@@ -788,10 +1174,17 @@ pub struct StoredLocalCommitment {
 	pub commitment_number: u64,
 	/// Snapshot for this commitment.
 	pub snapshot: PqCommitmentSnapshot,
-	/// Counterparty's verified PQ funding signature.
-	pub remote_funding_sig: PqSignature,
-	/// Counterparty's verified PQ HTLC signatures keyed by HTLC id.
+	/// Counterparty's per-commitment depth-8 SHRINCS HTLC key (`for_local = false`) for this commit.
+	pub remote_htlc_shrincs_pubkey: ShrincsPublicKey,
+	/// Counterparty's verified PQ funding signature (single-leaf modes; `None` for `HashstoneTree`).
+	pub remote_funding_sig: Option<PqSignature>,
+	/// Combined dual-leaf MuSig2 + remote SHRINCS funding sigs (`Some` for `HashstoneTree`).
+	pub musig2_funding_sigs: Option<StoredMusig2FundingSigs>,
+	/// Counterparty's verified normal-path PQ HTLC signatures keyed by HTLC id.
 	pub remote_htlc_sigs: HashMap<u64, PqSignature>,
+	/// Counterparty's verified triple-bagged emergency PQ HTLC signatures keyed by HTLC id
+	/// (`HashstoneTree`).
+	pub remote_emergency_htlc_sigs: HashMap<u64, PqSignature>,
 }
 
 /// Stored revoked counterparty commitment data used to construct instant hash-revocation penalties.
@@ -801,6 +1194,8 @@ pub struct RevokedRemoteCommitment {
 	pub per_commitment_secret: [u8; 32],
 	/// Snapshot of that revoked counterparty commitment.
 	pub snapshot: PqCommitmentSnapshot,
+	/// Counterparty's per-commitment depth-8 SHRINCS HTLC key for that revoked commitment.
+	pub remote_htlc_shrincs_pubkey: ShrincsPublicKey,
 }
 
 /// Outcome of watching a counterparty commitment transaction on-chain.
@@ -853,9 +1248,12 @@ struct PendingPqSplice {
 	local_new_secp: XOnlyPublicKey,
 	local_new_p521: P521PublicKey,
 	local_new_shrincs: ShrincsPublicKey,
-	remote_new_keys: Option<(XOnlyPublicKey, P521PublicKey, ShrincsPublicKey)>,
+	remote_new_keys: Option<(XOnlyPublicKey, P521PublicKey, ShrincsPublicKey, u8)>,
 	new_funding_tree: Option<PqFundingTree>,
 	local_splice_sig: Option<(OutPoint, PqSignature)>,
+	local_splice_nonce: Option<(u64, DualLeafMusig2Nonces)>,
+	remote_splice_nonces: Option<DualLeafMusig2Nonces>,
+	local_splice_musig2: Option<(OutPoint, DualLeafMusig2PartialSigs, Vec<u8>)>,
 }
 
 /// Builds an unsigned PQ splice transaction spending `old_funding_outpoint` (input 0) plus any
@@ -921,13 +1319,43 @@ pub struct PqChannelState<S: PqChannelSigner> {
 	pub remote_pubkeys: Option<PqChannelPublicKeys>,
 	/// Active channel balance + HTLC snapshot.
 	pub snapshot: PqCommitmentSnapshot,
-	next_htlc_id: u64,
+	next_opener_htlc_id: u64,
+	next_accepter_htlc_id: u64,
 	local_commit_num: u64,
 	remote_commit_num: u64,
+	/// Turn-based simplified commitment state machine.
+	pub turn_state: PqTurnState,
+	/// Optional override for whether the local node holds the initial turn (`None` falls back to
+	/// canonical `local.funding_secp < remote.funding_secp`).
+	local_initial_turn_override: Option<bool>,
+	/// True if peer sent `pq_update_noop` requesting the baton while we were mid-turn.
+	pub peer_requested_turn: bool,
 	/// Latest stored counterparty-signed local commitment for emergency unilateral exit.
 	pub latest_local_commitment: Option<StoredLocalCommitment>,
-	/// Counterparty's active revocation hash for `remote_commit_num`.
+	/// Counterparty's active revocation hash for each `remote_commit_num`.
 	remote_revocation_hashes: HashMap<u64, [u8; 32]>,
+	/// Counterparty's per-commitment HTLC SHRINCS pubkey (`for_local = true` from peer's POV)
+	/// for each `remote_commit_num`.
+	remote_htlc_shrincs_pubkeys: HashMap<u64, ShrincsPublicKey>,
+	/// Local MuSig2 secret nonce handle + public nonces reserved for receiving our local commit `n`.
+	local_commit_nonces: HashMap<u64, (u64, DualLeafMusig2Nonces)>,
+	/// Counterparty's MuSig2 public nonces for signing counterparty's commit `n`.
+	remote_commit_nonces: HashMap<u64, DualLeafMusig2Nonces>,
+	/// Local MuSig2 nonce handle + public nonces for cooperative close (`HashstoneTree`).
+	local_closing_nonce: Option<(u64, DualLeafMusig2Nonces)>,
+	/// Counterparty's MuSig2 public nonces for cooperative close (`HashstoneTree`).
+	remote_closing_nonces: Option<DualLeafMusig2Nonces>,
+	/// Cached local closing MuSig2 partials + SHRINCS sig keyed by `(fee, attempt)` so we never
+	/// re-sign the same closing leaf twice.
+	local_closing_musig2_cache: Option<(u64, u8, DualLeafMusig2PartialSigs, Vec<u8>)>,
+	/// Exact last sent `pq_commitment_signed` (cached for reconnect replay without re-signing).
+	cached_last_commitment_signed: Option<PqCommitmentSignedMsg>,
+	/// Exact last sent `pq_revoke_and_ack` (cached for reconnect replay).
+	cached_last_revoke_and_ack: Option<PqRevokeAndAckMsg>,
+	/// Last `per_commitment_secret` revealed by the counterparty (for `pq_channel_reestablish`).
+	last_remote_per_commitment_secret: [u8; 32],
+	/// Next expected counterparty revocation number.
+	next_remote_revocation_number: u64,
 	/// Unrevoked remote commitment snapshots awaiting `revoke_and_ack`.
 	pending_remote_snapshots: HashMap<u64, PqCommitmentSnapshot>,
 	/// Revoked remote commitments + revealed secrets for instant breach justice!
@@ -939,7 +1367,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 	/// Initiates an outbound PQ channel according to `policy` and both peers' `InitFeatures`.
 	///
 	/// Strictly enforces `policy` (never downgrades if `PqHybridOnly` or fallback disabled)
-	/// and caps `max_accepted_htlcs <= PQ_MAX_ACCEPTED_HTLCS (44)`.
+	/// and caps `max_accepted_htlcs <= mode.max_accepted_htlcs()`.
 	pub fn new_outbound(
 		channel_id: ChannelId, policy: ChannelCryptoPolicy, our_init: &InitFeatures,
 		their_init: &InitFeatures, funding_satoshis: u64, push_msat: u64, dust_limit_satoshis: u64,
@@ -965,6 +1393,9 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		}
 		let capped_htlcs = max_accepted_htlcs.min(mode.max_accepted_htlcs());
 		let first_revocation_hash = signer.revocation_hash(0);
+		let first_htlc_shrincs_pubkey = signer
+			.per_commitment_htlc_shrincs_pubkey(0, true)
+			.map_err(|_| PqChannelError::SignerError)?;
 		let msg = PqOpenChannelMsg {
 			channel_id,
 			channel_type: negotiated.clone(),
@@ -975,6 +1406,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			max_accepted_htlcs: capped_htlcs,
 			pubkeys: signer.pubkeys().clone(),
 			first_revocation_hash,
+			first_htlc_shrincs_pubkey,
 		};
 		let state = Self {
 			channel_id,
@@ -996,11 +1428,25 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 				accepter_msat: push_msat,
 				htlcs: Vec::new(),
 			},
-			next_htlc_id: 0,
+			next_opener_htlc_id: 0,
+			next_accepter_htlc_id: 1,
 			local_commit_num: 0,
 			remote_commit_num: 0,
+			turn_state: PqTurnState::WaitIdle,
+			local_initial_turn_override: None,
+			peer_requested_turn: false,
 			latest_local_commitment: None,
 			remote_revocation_hashes: new_hash_map(),
+			remote_htlc_shrincs_pubkeys: new_hash_map(),
+			local_commit_nonces: new_hash_map(),
+			remote_commit_nonces: new_hash_map(),
+			local_closing_nonce: None,
+			remote_closing_nonces: None,
+			local_closing_musig2_cache: None,
+			cached_last_commitment_signed: None,
+			cached_last_revoke_and_ack: None,
+			last_remote_per_commitment_secret: [0u8; 32],
+			next_remote_revocation_number: 0,
 			pending_remote_snapshots: new_hash_map(),
 			revoked_remote_commitments: new_hash_map(),
 			pending_splice: None,
@@ -1029,6 +1475,19 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		let capped_htlcs =
 			max_accepted_htlcs.min(open.max_accepted_htlcs).min(mode.max_accepted_htlcs());
 		let first_revocation_hash = signer.revocation_hash(0);
+		let first_htlc_shrincs_pubkey = signer
+			.per_commitment_htlc_shrincs_pubkey(0, true)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let mut local_commit_nonces = new_hash_map();
+		let first_nonces = if mode == PqChannelMode::HashstoneTree {
+			let (handle, pub_nonces) = signer
+				.create_funding_musig2_nonces(&open.pubkeys.funding_secp, &open.pubkeys.funding_p521)
+				.map_err(|_| PqChannelError::SignerError)?;
+			local_commit_nonces.insert(0, (handle, pub_nonces));
+			Some(pub_nonces)
+		} else {
+			None
+		};
 		let accept = PqAcceptChannelMsg {
 			channel_id: open.channel_id,
 			channel_type: open.channel_type.clone(),
@@ -1037,9 +1496,13 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			max_accepted_htlcs: capped_htlcs,
 			pubkeys: signer.pubkeys().clone(),
 			first_revocation_hash,
+			first_htlc_shrincs_pubkey,
+			first_nonces,
 		};
 		let mut remote_revocation_hashes = new_hash_map();
 		remote_revocation_hashes.insert(0, open.first_revocation_hash);
+		let mut remote_htlc_shrincs_pubkeys = new_hash_map();
+		remote_htlc_shrincs_pubkeys.insert(0, open.first_htlc_shrincs_pubkey);
 		let state = Self {
 			channel_id: open.channel_id,
 			channel_type: open.channel_type.clone(),
@@ -1060,16 +1523,185 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 				accepter_msat: open.push_msat,
 				htlcs: Vec::new(),
 			},
-			next_htlc_id: 0,
+			next_opener_htlc_id: 0,
+			next_accepter_htlc_id: 1,
 			local_commit_num: 0,
 			remote_commit_num: 0,
+			turn_state: PqTurnState::WaitIdle,
+			local_initial_turn_override: None,
+			peer_requested_turn: false,
 			latest_local_commitment: None,
 			remote_revocation_hashes,
+			remote_htlc_shrincs_pubkeys,
+			local_commit_nonces,
+			remote_commit_nonces: new_hash_map(),
+			local_closing_nonce: None,
+			remote_closing_nonces: None,
+			local_closing_musig2_cache: None,
+			cached_last_commitment_signed: None,
+			cached_last_revoke_and_ack: None,
+			last_remote_per_commitment_secret: [0u8; 32],
+			next_remote_revocation_number: 0,
 			pending_remote_snapshots: new_hash_map(),
 			revoked_remote_commitments: new_hash_map(),
 			pending_splice: None,
 		};
 		Ok((state, accept))
+	}
+
+	/// Sets whether this node holds the initial turn baton when entering [`PqChannelPhase::Normal`]
+	/// (typically `our_node_id.serialize() < remote_node_id.serialize()` per Rusty's rule).
+	pub fn set_initial_turn_holder(&mut self, local_holds_first: bool) {
+		self.local_initial_turn_override = Some(local_holds_first);
+	}
+
+	/// Returns the current [`PqTurnState`].
+	pub fn turn_state(&self) -> PqTurnState {
+		self.turn_state
+	}
+
+	fn compute_initial_turn_holder(&self) -> bool {
+		if let Some(override_val) = self.local_initial_turn_override {
+			return override_val;
+		}
+		if let Some(remote) = self.remote_pubkeys.as_ref() {
+			self.signer.pubkeys().funding_secp.serialize() < remote.funding_secp.serialize()
+		} else {
+			self.is_opener
+		}
+	}
+
+	/// Requests the turn baton from the counterparty by producing `pq_update_noop` (`33031`).
+	pub fn request_turn(&self) -> Result<PqUpdateNoopMsg, PqChannelError> {
+		if self.phase != PqChannelPhase::Normal {
+			return Err(PqChannelError::InvalidState("channel not in Normal phase"));
+		}
+		Ok(PqUpdateNoopMsg { channel_id: self.channel_id })
+	}
+
+	/// Handles an inbound `pq_update_noop` (`33031`). If we are `HoldIdle`, immediately yields
+	/// the baton (`HoldIdle -> WaitIdle`) and returns `Some(PqYieldMsg)`. Otherwise marks
+	/// `peer_requested_turn = true` so we yield as soon as the current turn completes.
+	pub fn receive_update_noop(
+		&mut self, msg: &PqUpdateNoopMsg,
+	) -> Result<Option<PqYieldMsg>, PqChannelError> {
+		if msg.channel_id != self.channel_id {
+			return Err(PqChannelError::InvalidState("channel_id mismatch"));
+		}
+		if self.phase != PqChannelPhase::Normal {
+			return Err(PqChannelError::InvalidState("channel not in Normal phase"));
+		}
+		if self.turn_state == PqTurnState::HoldIdle {
+			self.turn_state = PqTurnState::WaitIdle;
+			self.peer_requested_turn = false;
+			Ok(Some(PqYieldMsg { channel_id: self.channel_id }))
+		} else {
+			self.peer_requested_turn = true;
+			Ok(None)
+		}
+	}
+
+	/// Voluntarily yields the turn baton when `HoldIdle`, moving `HoldIdle -> WaitIdle`.
+	pub fn yield_turn(&mut self) -> Result<PqYieldMsg, PqChannelError> {
+		if self.phase != PqChannelPhase::Normal || self.turn_state != PqTurnState::HoldIdle {
+			return Err(PqChannelError::InvalidState("cannot yield turn when not HoldIdle"));
+		}
+		self.turn_state = PqTurnState::WaitIdle;
+		self.peer_requested_turn = false;
+		Ok(PqYieldMsg { channel_id: self.channel_id })
+	}
+
+	/// Handles an inbound `pq_yield` (`33033`), taking the turn baton (`WaitIdle -> HoldIdle`).
+	pub fn receive_yield(&mut self, msg: &PqYieldMsg) -> Result<(), PqChannelError> {
+		if msg.channel_id != self.channel_id {
+			return Err(PqChannelError::InvalidState("channel_id mismatch"));
+		}
+		if self.phase != PqChannelPhase::Normal {
+			return Err(PqChannelError::InvalidState("channel not in Normal phase"));
+		}
+		if self.turn_state != PqTurnState::WaitIdle {
+			return Err(PqChannelError::InvalidState("unexpected pq_yield when not WaitIdle"));
+		}
+		self.turn_state = PqTurnState::HoldIdle;
+		Ok(())
+	}
+
+	/// Builds a `pq_channel_reestablish` (`33035`) message on reconnect.
+	pub fn build_channel_reestablish(&mut self) -> Result<PqChannelReestablishMsg, PqChannelError> {
+		let next_commit = self.local_commit_num + 1;
+		let my_current_revocation_hash = self.signer.revocation_hash(next_commit);
+		let my_current_htlc_shrincs_pubkey = self
+			.signer
+			.per_commitment_htlc_shrincs_pubkey(next_commit, true)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let my_next_nonces = if self.mode == PqChannelMode::HashstoneTree {
+			Some(self.ensure_local_commit_nonces(next_commit)?)
+		} else {
+			None
+		};
+		Ok(PqChannelReestablishMsg {
+			channel_id: self.channel_id,
+			next_commitment_number: next_commit,
+			next_revocation_number: self.next_remote_revocation_number,
+			turn_unfinished: self.turn_state.is_unfinished(),
+			your_last_per_commitment_secret: self.last_remote_per_commitment_secret,
+			my_current_revocation_hash,
+			my_current_htlc_shrincs_pubkey,
+			my_next_nonces,
+		})
+	}
+
+	/// Processes counterparty's `pq_channel_reestablish` (`33035`) and returns the exact cached
+	/// wire messages (`pq_revoke_and_ack` and/or `pq_commitment_signed`) that must be
+	/// retransmitted WITHOUT ever re-signing any SHRINCS leaf.
+	pub fn receive_channel_reestablish(
+		&mut self, msg: &PqChannelReestablishMsg,
+	) -> Result<Vec<PqWireMessage>, PqChannelError> {
+		if msg.channel_id != self.channel_id {
+			return Err(PqChannelError::InvalidState("channel_id mismatch"));
+		}
+		// Refresh peer's next revocation hash, HTLC key, and MuSig2 nonces for their next commit.
+		self.remote_revocation_hashes
+			.insert(msg.next_commitment_number, msg.my_current_revocation_hash);
+		self.remote_htlc_shrincs_pubkeys
+			.insert(msg.next_commitment_number, msg.my_current_htlc_shrincs_pubkey);
+		if let Some(nonces) = msg.my_next_nonces {
+			self.remote_commit_nonces.insert(msg.next_commitment_number, nonces);
+		}
+
+		let mut replays: Vec<PqWireMessage> = Vec::new();
+		// If peer has not yet received our last revoke_and_ack, replay exact cached message.
+		if let Some(ref cached_raa) = self.cached_last_revoke_and_ack {
+			if msg.next_revocation_number <= cached_raa.revoked_commitment_number {
+				replays.push(PqWireMessage::RevokeAndAck(cached_raa.clone()));
+			}
+		}
+		// If peer has not yet received our last commitment_signed, replay exact cached message
+		// (never re-signing SHRINCS leaf `commitment_number`!).
+		if let Some(ref cached_cs) = self.cached_last_commitment_signed {
+			if msg.next_commitment_number == cached_cs.commitment_number {
+				replays.push(PqWireMessage::CommitmentSigned(cached_cs.clone()));
+			}
+		}
+		Ok(replays)
+	}
+
+	fn ensure_local_commit_nonces(
+		&mut self, commit_num: u64,
+	) -> Result<DualLeafMusig2Nonces, PqChannelError> {
+		if let Some((_, pub_nonces)) = self.local_commit_nonces.get(&commit_num) {
+			return Ok(*pub_nonces);
+		}
+		let remote = self
+			.remote_pubkeys
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+		let (handle, pub_nonces) = self
+			.signer
+			.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
+			.map_err(|_| PqChannelError::SignerError)?;
+		self.local_commit_nonces.insert(commit_num, (handle, pub_nonces));
+		Ok(pub_nonces)
 	}
 
 	/// Processes `pq_accept_channel` on the opener side, locking in the 2-of-2 P2MR funding script.
@@ -1090,6 +1722,13 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		self.max_accepted_htlcs = self.max_accepted_htlcs.min(accept.max_accepted_htlcs);
 		self.remote_pubkeys = Some(accept.pubkeys.clone());
 		self.remote_revocation_hashes.insert(0, accept.first_revocation_hash);
+		self.remote_htlc_shrincs_pubkeys.insert(0, accept.first_htlc_shrincs_pubkey);
+		if self.mode == PqChannelMode::HashstoneTree {
+			let nonces = accept
+				.first_nonces
+				.ok_or(PqChannelError::InvalidState("missing first_nonces for HashstoneTree"))?;
+			self.remote_commit_nonces.insert(0, nonces);
+		}
 		self.phase = PqChannelPhase::AwaitingFunding;
 		self.funding_tree()
 	}
@@ -1191,6 +1830,20 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.signer
 			.preview_funding_pubkeys(new_funding_gen)
 			.map_err(|_| PqChannelError::SignerError)?;
+		let (local_splice_nonce, splice_nonces) = if self.mode == PqChannelMode::HashstoneTree {
+			let remote = self
+				.remote_pubkeys
+				.as_ref()
+				.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+			let (handle, pub_nonces) = self
+				.signer
+				.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
+				.map_err(|_| PqChannelError::SignerError)?;
+			(Some((handle, pub_nonces)), Some(pub_nonces))
+		} else {
+			(None, None)
+		};
+		let new_funding_shrincs_depth = self.signer.pubkeys().funding_shrincs_depth;
 		self.pending_splice = Some(PendingPqSplice {
 			new_funding_gen,
 			relative_satoshis,
@@ -1202,6 +1855,9 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			remote_new_keys: None,
 			new_funding_tree: None,
 			local_splice_sig: None,
+			local_splice_nonce,
+			remote_splice_nonces: None,
+			local_splice_musig2: None,
 		});
 		Ok(PqSpliceInitMsg {
 			channel_id: self.channel_id,
@@ -1211,6 +1867,8 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			new_funding_secp: local_new_secp,
 			new_funding_p521: local_new_p521,
 			new_funding_shrincs: local_new_shrincs,
+			new_funding_shrincs_depth,
+			splice_nonces,
 		})
 	}
 
@@ -1242,6 +1900,23 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.signer
 			.preview_funding_pubkeys(expected_gen)
 			.map_err(|_| PqChannelError::SignerError)?;
+		let (local_splice_nonce, splice_nonces, remote_splice_nonces) =
+			if self.mode == PqChannelMode::HashstoneTree {
+				let remote_n = msg
+					.splice_nonces
+					.ok_or(PqChannelError::InvalidState("missing splice_nonces"))?;
+				let remote = self
+					.remote_pubkeys
+					.as_ref()
+					.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+				let (handle, pub_nonces) = self
+					.signer
+					.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
+					.map_err(|_| PqChannelError::SignerError)?;
+				(Some((handle, pub_nonces)), Some(pub_nonces), Some(remote_n))
+			} else {
+				(None, None, None)
+			};
 		let new_funding_tree = build_funding_tree(
 			self.mode,
 			&local_new_shrincs,
@@ -1251,6 +1926,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			&local_new_p521,
 			&msg.new_funding_p521,
 		);
+		let new_funding_shrincs_depth = self.signer.pubkeys().funding_shrincs_depth;
 		self.pending_splice = Some(PendingPqSplice {
 			new_funding_gen: expected_gen,
 			relative_satoshis: msg.relative_satoshis,
@@ -1263,9 +1939,13 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 				msg.new_funding_secp,
 				msg.new_funding_p521,
 				msg.new_funding_shrincs,
+				msg.new_funding_shrincs_depth,
 			)),
 			new_funding_tree: Some(new_funding_tree),
 			local_splice_sig: None,
+			local_splice_nonce,
+			remote_splice_nonces,
+			local_splice_musig2: None,
 		});
 		Ok(PqSpliceAckMsg {
 			channel_id: self.channel_id,
@@ -1273,6 +1953,8 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			new_funding_secp: local_new_secp,
 			new_funding_p521: local_new_p521,
 			new_funding_shrincs: local_new_shrincs,
+			new_funding_shrincs_depth,
+			splice_nonces,
 		})
 	}
 
@@ -1294,6 +1976,12 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		if msg.new_funding_gen != pending.new_funding_gen {
 			return Err(PqChannelError::InvalidState("splice_ack funding_gen mismatch"));
 		}
+		if self.mode == PqChannelMode::HashstoneTree {
+			let remote_n = msg
+				.splice_nonces
+				.ok_or(PqChannelError::InvalidState("missing splice_ack nonces"))?;
+			pending.remote_splice_nonces = Some(remote_n);
+		}
 		let new_funding_tree = build_funding_tree(
 			self.mode,
 			&pending.local_new_shrincs,
@@ -1303,8 +1991,12 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			&pending.local_new_p521,
 			&msg.new_funding_p521,
 		);
-		pending.remote_new_keys =
-			Some((msg.new_funding_secp, msg.new_funding_p521, msg.new_funding_shrincs));
+		pending.remote_new_keys = Some((
+			msg.new_funding_secp,
+			msg.new_funding_p521,
+			msg.new_funding_shrincs,
+			msg.new_funding_shrincs_depth,
+		));
 		pending.new_funding_tree = Some(new_funding_tree.clone());
 		Ok(new_funding_tree)
 	}
@@ -1347,6 +2039,84 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			extra_outputs,
 		);
 		let new_funding_outpoint = OutPoint { txid: tx.compute_txid(), vout: 0 };
+		let mut spent = Vec::with_capacity(1 + spent_extra_outputs.len());
+		spent.push(self.funding_txout()?);
+		spent.extend_from_slice(spent_extra_outputs);
+
+		if self.mode == PqChannelMode::HashstoneTree {
+			let cached = self
+				.pending_splice
+				.as_ref()
+				.and_then(|p| p.local_splice_musig2.as_ref())
+				.and_then(|(op, partials, emerg_s)| {
+					if *op == new_funding_outpoint {
+						Some((*partials, emerg_s.clone()))
+					} else {
+						None
+					}
+				});
+			let (partials, emergency_shrincs_sig) = match cached {
+				Some(c) => c,
+				None => {
+					let (local_handle, remote_nonces) = {
+						let pending = self.pending_splice.as_ref().unwrap();
+						let (h, _) = pending
+							.local_splice_nonce
+							.ok_or(PqChannelError::InvalidState("missing local splice nonces"))?;
+						let rn = pending
+							.remote_splice_nonces
+							.ok_or(PqChannelError::InvalidState("missing remote splice nonces"))?;
+						(h, rn)
+					};
+					let emergency_leaf = old_tree
+						.emergency_leaf
+						.as_ref()
+						.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+					let (fast_secp, fast_p521, _) =
+						Self::sighashes_for_leaf(&tx, &spent, &old_tree.pqc_leaf)?;
+					let (emerg_secp, emerg_p521, emerg_shrincs) =
+						Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
+					let remote = self
+						.remote_pubkeys
+						.as_ref()
+						.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+					let partials = self
+						.signer
+						.sign_funding_musig2_partials(
+							local_handle,
+							&remote.funding_secp,
+							&remote.funding_p521,
+							&remote_nonces,
+							&fast_secp,
+							&fast_p521,
+							&emerg_secp,
+							&emerg_p521,
+						)
+						.map_err(|_| PqChannelError::SignerError)?;
+					let emerg_s = self
+						.signer
+						.sign_force_close_funding_shrincs(&emerg_shrincs, false)
+						.map_err(|_| PqChannelError::SignerError)?;
+					if let Some(pending) = self.pending_splice.as_mut() {
+						pending.local_splice_musig2 =
+							Some((new_funding_outpoint, partials, emerg_s.clone()));
+					}
+					(partials, emerg_s)
+				},
+			};
+			return Ok((
+				tx,
+				PqSpliceLockedMsg {
+					channel_id: self.channel_id,
+					new_funding_gen,
+					new_funding_outpoint,
+					splice_tx_signature: Vec::new(),
+					musig2_partials: Some(partials),
+					emergency_shrincs_sig,
+				},
+			));
+		}
+
 		let cached_sig = self
 			.pending_splice
 			.as_ref()
@@ -1355,14 +2125,17 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		let sig = match cached_sig {
 			Some(sig) => sig,
 			None => {
-				let mut spent = Vec::with_capacity(1 + spent_extra_outputs.len());
-				spent.push(self.funding_txout()?);
-				spent.extend_from_slice(spent_extra_outputs);
 				let (sh_secp, sh_p521, sh_shrincs) =
 					Self::sighashes_for_leaf(&tx, &spent, &old_tree.pqc_leaf)?;
 				let sig = self
 					.signer
-					.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+					.sign_funding_p2mr_input(
+						PqFundingLeafKind::ForceClose,
+						&sh_secp,
+						&sh_p521,
+						&sh_shrincs,
+						false,
+					)
 					.map_err(|_| PqChannelError::SignerError)?;
 				if let Some(pending) = self.pending_splice.as_mut() {
 					pending.local_splice_sig = Some((new_funding_outpoint, sig.clone()));
@@ -1377,6 +2150,8 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 				new_funding_gen,
 				new_funding_outpoint,
 				splice_tx_signature: sig.to_wire_bytes(),
+				musig2_partials: None,
+				emergency_shrincs_sig: Vec::new(),
 			},
 		))
 	}
@@ -1403,7 +2178,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.pending_splice
 			.clone()
 			.ok_or(PqChannelError::InvalidState("no pending splice"))?;
-		let (remote_new_secp, remote_new_p521, remote_new_shrincs) = pending
+		let (remote_new_secp, remote_new_p521, remote_new_shrincs, remote_new_depth) = pending
 			.remote_new_keys
 			.ok_or(PqChannelError::InvalidState("splice_ack not yet received"))?;
 		let new_tree = pending
@@ -1439,33 +2214,107 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.remote_pubkeys
 			.as_ref()
 			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
-		let remote_sig =
-			PqSignature::from_wire_bytes(self.mode, &remote_locked.splice_tx_signature, false)
-				.map_err(|_| PqChannelError::InvalidSignature("malformed splice tx signature"))?;
-		if !verify_pq_signature(
-			self.mode,
-			&remote_old_keys.funding_secp,
-			&remote_old_keys.funding_p521,
-			&remote_old_keys.funding_shrincs,
-			&sh_secp,
-			&sh_p521,
-			&sh_shrincs,
-			&remote_sig,
-		) {
-			return Err(PqChannelError::InvalidSignature("splice tx signature verification failed"));
-		}
 
-		let local_sig = match pending.local_splice_sig.as_ref() {
-			Some((op, sig)) if *op == expected_new_outpoint => sig.clone(),
-			_ => self
-				.signer
-				.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
-				.map_err(|_| PqChannelError::SignerError)?,
-		};
-		let (sig_first, sig_second) =
-			if old_tree.local_first { (&local_sig, &remote_sig) } else { (&remote_sig, &local_sig) };
-		tx.input[0].witness = build_witness_2of2(&old_tree.pqc_leaf, sig_first, sig_second, &[])
-			.map_err(PqChannelError::InvalidState)?;
+		if self.mode == PqChannelMode::HashstoneTree {
+			let remote_partials = remote_locked
+				.musig2_partials
+				.ok_or(PqChannelError::InvalidSignature("missing splice MuSig2 partials"))?;
+			let (_, local_pub_nonces) = pending
+				.local_splice_nonce
+				.ok_or(PqChannelError::InvalidState("missing local splice nonces"))?;
+			let remote_pub_nonces = pending
+				.remote_splice_nonces
+				.ok_or(PqChannelError::InvalidState("missing remote splice nonces"))?;
+			let local_keys = self.signer.pubkeys();
+			verify_dual_ecc_musig2_partial(
+				&local_keys.funding_secp,
+				&remote_old_keys.funding_secp,
+				&local_keys.funding_p521,
+				&remote_old_keys.funding_p521,
+				&local_pub_nonces.fast,
+				&remote_pub_nonces.fast,
+				&sh_secp,
+				&sh_p521,
+				&remote_partials.fast,
+			)
+			.map_err(|_| PqChannelError::InvalidSignature("bad splice fast MuSig2 partial"))?;
+			let local_partials = match pending.local_splice_musig2.as_ref() {
+				Some((op, p, _)) if *op == expected_new_outpoint => *p,
+				_ => {
+					let (h, _) = pending.local_splice_nonce.unwrap();
+					let emergency_leaf = old_tree.emergency_leaf.as_ref().unwrap();
+					let (emerg_secp, emerg_p521, _) =
+						Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
+					self.signer
+						.sign_funding_musig2_partials(
+							h,
+							&remote_old_keys.funding_secp,
+							&remote_old_keys.funding_p521,
+							&remote_pub_nonces,
+							&sh_secp,
+							&sh_p521,
+							&emerg_secp,
+							&emerg_p521,
+						)
+						.map_err(|_| PqChannelError::SignerError)?
+				},
+			};
+			let (agg_secp, agg_p521) = combine_dual_ecc_musig2_partials(
+				&local_keys.funding_secp,
+				&remote_old_keys.funding_secp,
+				&local_keys.funding_p521,
+				&remote_old_keys.funding_p521,
+				&local_pub_nonces.fast,
+				&remote_pub_nonces.fast,
+				&sh_secp,
+				&sh_p521,
+				&local_partials.fast,
+				&remote_partials.fast,
+			)
+			.map_err(|_| PqChannelError::InvalidSignature("failed to combine splice MuSig2"))?;
+			tx.input[0].witness =
+				build_witness_funding_musig2_fast(&old_tree.pqc_leaf, &agg_secp, &agg_p521);
+		} else {
+			let remote_sig =
+				PqSignature::from_wire_bytes(self.mode, &remote_locked.splice_tx_signature, false)
+					.map_err(|_| PqChannelError::InvalidSignature("malformed splice tx signature"))?;
+			if !verify_pq_signature(
+				self.mode,
+				&remote_old_keys.funding_secp,
+				&remote_old_keys.funding_p521,
+				&remote_old_keys.funding_shrincs,
+				&sh_secp,
+				&sh_p521,
+				&sh_shrincs,
+				&remote_sig,
+			) {
+				return Err(PqChannelError::InvalidSignature(
+					"splice tx signature verification failed",
+				));
+			}
+
+			let local_sig = match pending.local_splice_sig.as_ref() {
+				Some((op, sig)) if *op == expected_new_outpoint => sig.clone(),
+				_ => self
+					.signer
+					.sign_funding_p2mr_input(
+						PqFundingLeafKind::ForceClose,
+						&sh_secp,
+						&sh_p521,
+						&sh_shrincs,
+						false,
+					)
+					.map_err(|_| PqChannelError::SignerError)?,
+			};
+			let (sig_first, sig_second) = if old_tree.local_first {
+				(&local_sig, &remote_sig)
+			} else {
+				(&remote_sig, &local_sig)
+			};
+			tx.input[0].witness =
+				build_witness_2of2(&old_tree.pqc_leaf, sig_first, sig_second, &[])
+					.map_err(PqChannelError::InvalidState)?;
+		}
 
 		let (_, new_opener_msat, new_accepter_msat) =
 			self.compute_splice_balances(pending.relative_satoshis, pending.initiator_is_local)?;
@@ -1479,6 +2328,9 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			expected_new_outpoint,
 			pending.new_funding_satoshis,
 		)?;
+		if let Some(remote) = self.remote_pubkeys.as_mut() {
+			remote.funding_shrincs_depth = remote_new_depth;
+		}
 		self.snapshot.opener_msat = new_opener_msat;
 		self.snapshot.accepter_msat = new_accepter_msat;
 		self.pending_splice = None;
@@ -1553,7 +2405,8 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 
 	fn build_commitment_for(
 		&self, for_local: bool, commitment_number: u64, snapshot: &PqCommitmentSnapshot,
-		revocation_hash: [u8; 32],
+		revocation_hash: [u8; 32], holder_htlc_shrincs: &ShrincsPublicKey,
+		remote_htlc_shrincs: &ShrincsPublicKey,
 	) -> Result<BuiltPqCommitmentTransaction, PqChannelError> {
 		let funding_outpoint =
 			self.funding_outpoint.ok_or(PqChannelError::InvalidState("funding outpoint unset"))?;
@@ -1590,10 +2443,10 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			remote_payment_shrincs: &cp_keys.payment_shrincs,
 			remote_payment_secp: &cp_keys.payment_secp,
 			remote_payment_p521: &cp_keys.payment_p521,
-			holder_htlc_shrincs: &holder_keys.htlc_shrincs,
+			holder_htlc_shrincs,
 			holder_htlc_secp: &holder_keys.htlc_secp,
 			holder_htlc_p521: &holder_keys.htlc_p521,
-			remote_htlc_shrincs: &cp_keys.htlc_shrincs,
+			remote_htlc_shrincs,
 			remote_htlc_secp: &cp_keys.htlc_secp,
 			remote_htlc_p521: &cp_keys.htlc_p521,
 			remote_revocation_shrincs: &cp_keys.revocation_shrincs,
@@ -1601,6 +2454,203 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			remote_revocation_p521: &cp_keys.revocation_p521,
 			htlcs: &htlcs,
 		}))
+	}
+
+	fn sign_remote_commitment_funding(
+		&self, commitment_number: u64, tx: &Transaction,
+	) -> Result<
+		(Vec<u8>, Option<DualLeafMusig2Nonces>, Option<DualLeafMusig2PartialSigs>, Vec<u8>),
+		PqChannelError,
+	> {
+		let funding_tree = self.funding_tree()?;
+		let spent = [self.funding_txout()?];
+		let (fast_secp, fast_p521, fast_shrincs) =
+			Self::sighashes_for_leaf(tx, &spent, &funding_tree.pqc_leaf)?;
+
+		if self.mode == PqChannelMode::HashstoneTree {
+			let emergency_leaf = funding_tree
+				.emergency_leaf
+				.as_ref()
+				.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+			let (emerg_secp, emerg_p521, emerg_shrincs) =
+				Self::sighashes_for_leaf(tx, &spent, emergency_leaf)?;
+			let remote = self
+				.remote_pubkeys
+				.as_ref()
+				.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+			let remote_nonces = *self
+				.remote_commit_nonces
+				.get(&commitment_number)
+				.ok_or(PqChannelError::InvalidState("missing remote MuSig2 nonces for commit"))?;
+			let (ephem_handle, signer_nonces) = self
+				.signer
+				.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
+				.map_err(|_| PqChannelError::SignerError)?;
+			let partials = self
+				.signer
+				.sign_funding_musig2_partials(
+					ephem_handle,
+					&remote.funding_secp,
+					&remote.funding_p521,
+					&remote_nonces,
+					&fast_secp,
+					&fast_p521,
+					&emerg_secp,
+					&emerg_p521,
+				)
+				.map_err(|_| PqChannelError::SignerError)?;
+			let emerg_shrincs_sig = self
+				.signer
+				.sign_commitment_funding_shrincs(commitment_number, &emerg_shrincs, false)
+				.map_err(|_| PqChannelError::SignerError)?;
+			Ok((Vec::new(), Some(signer_nonces), Some(partials), emerg_shrincs_sig))
+		} else {
+			let sig = self
+				.signer
+				.sign_funding_p2mr_input(
+					PqFundingLeafKind::Commitment(commitment_number),
+					&fast_secp,
+					&fast_p521,
+					&fast_shrincs,
+					false,
+				)
+				.map_err(|_| PqChannelError::SignerError)?;
+			Ok((sig.to_wire_bytes(), None, None, Vec::new()))
+		}
+	}
+
+	fn verify_and_store_local_commitment_funding(
+		&mut self, commitment_number: u64, tx: &Transaction, wire_sig: &[u8],
+		signer_nonces: Option<DualLeafMusig2Nonces>,
+		remote_partials: Option<DualLeafMusig2PartialSigs>, emergency_shrincs_sig: &[u8],
+	) -> Result<(Option<PqSignature>, Option<StoredMusig2FundingSigs>), PqChannelError> {
+		let funding_tree = self.funding_tree()?;
+		let spent = [self.funding_txout()?];
+		let (fast_secp, fast_p521, fast_shrincs) =
+			Self::sighashes_for_leaf(tx, &spent, &funding_tree.pqc_leaf)?;
+		let remote = self
+			.remote_pubkeys
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+
+		if self.mode == PqChannelMode::HashstoneTree {
+			let emergency_leaf = funding_tree
+				.emergency_leaf
+				.as_ref()
+				.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+			let (emerg_secp, emerg_p521, emerg_shrincs) =
+				Self::sighashes_for_leaf(tx, &spent, emergency_leaf)?;
+			let remote_signer_nonces = signer_nonces
+				.ok_or(PqChannelError::InvalidSignature("missing MuSig2 signer nonces"))?;
+			let remote_partials = remote_partials
+				.ok_or(PqChannelError::InvalidSignature("missing MuSig2 partial sigs"))?;
+			if !verify_shrincs_signature(
+				&remote.funding_shrincs,
+				&emerg_shrincs,
+				emergency_shrincs_sig,
+			) {
+				return Err(PqChannelError::InvalidSignature(
+					"bad emergency funding SHRINCS signature",
+				));
+			}
+			let (local_handle, local_pub_nonces) = self
+				.local_commit_nonces
+				.remove(&commitment_number)
+				.ok_or(PqChannelError::InvalidState("missing local MuSig2 nonce for commit"))?;
+			let local = self.signer.pubkeys();
+			verify_dual_ecc_musig2_partial(
+				&local.funding_secp,
+				&remote.funding_secp,
+				&local.funding_p521,
+				&remote.funding_p521,
+				&local_pub_nonces.fast,
+				&remote_signer_nonces.fast,
+				&fast_secp,
+				&fast_p521,
+				&remote_partials.fast,
+			)
+			.map_err(|_| PqChannelError::InvalidSignature("bad fast MuSig2 partial"))?;
+			verify_dual_ecc_musig2_partial(
+				&local.funding_secp,
+				&remote.funding_secp,
+				&local.funding_p521,
+				&remote.funding_p521,
+				&local_pub_nonces.emergency,
+				&remote_signer_nonces.emergency,
+				&emerg_secp,
+				&emerg_p521,
+				&remote_partials.emergency,
+			)
+			.map_err(|_| PqChannelError::InvalidSignature("bad emergency MuSig2 partial"))?;
+
+			// Co-sign our own nonce handle immediately and combine into ready-to-broadcast sigs!
+			let local_partials = self
+				.signer
+				.sign_funding_musig2_partials(
+					local_handle,
+					&remote.funding_secp,
+					&remote.funding_p521,
+					&remote_signer_nonces,
+					&fast_secp,
+					&fast_p521,
+					&emerg_secp,
+					&emerg_p521,
+				)
+				.map_err(|_| PqChannelError::SignerError)?;
+			let (fast_secp_sig, fast_p521_sig) = combine_dual_ecc_musig2_partials(
+				&local.funding_secp,
+				&remote.funding_secp,
+				&local.funding_p521,
+				&remote.funding_p521,
+				&local_pub_nonces.fast,
+				&remote_signer_nonces.fast,
+				&fast_secp,
+				&fast_p521,
+				&local_partials.fast,
+				&remote_partials.fast,
+			)
+			.map_err(|_| PqChannelError::InvalidSignature("fast MuSig2 combine failed"))?;
+			let (emergency_secp_sig, emergency_p521_sig) = combine_dual_ecc_musig2_partials(
+				&local.funding_secp,
+				&remote.funding_secp,
+				&local.funding_p521,
+				&remote.funding_p521,
+				&local_pub_nonces.emergency,
+				&remote_signer_nonces.emergency,
+				&emerg_secp,
+				&emerg_p521,
+				&local_partials.emergency,
+				&remote_partials.emergency,
+			)
+			.map_err(|_| PqChannelError::InvalidSignature("emergency MuSig2 combine failed"))?;
+
+			Ok((
+				None,
+				Some(StoredMusig2FundingSigs {
+					fast_secp_sig,
+					fast_p521_sig,
+					emergency_secp_sig,
+					emergency_p521_sig,
+					remote_emergency_shrincs_sig: emergency_shrincs_sig.to_vec(),
+				}),
+			))
+		} else {
+			let remote_sig = PqSignature::from_wire_bytes(self.mode, wire_sig, false)
+				.map_err(PqChannelError::InvalidSignature)?;
+			if !verify_pq_signature(
+				self.mode,
+				&remote.funding_secp,
+				&remote.funding_p521,
+				&remote.funding_shrincs,
+				&fast_secp,
+				&fast_p521,
+				&fast_shrincs,
+				&remote_sig,
+			) {
+				return Err(PqChannelError::InvalidSignature("bad commitment funding signature"));
+			}
+			Ok((Some(remote_sig), None))
+		}
 	}
 
 	/// Opener: binds the funding outpoint and signs accepter's initial commitment 0.
@@ -1615,20 +2665,38 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.remote_revocation_hashes
 			.get(&0)
 			.ok_or(PqChannelError::InvalidState("missing remote revocation hash 0"))?;
-		let built = self.build_commitment_for(false, 0, &self.snapshot, remote_rev0)?;
-		let funding_tree = self.funding_tree()?;
-		let spent = [self.funding_txout()?];
-		let (sh_secp, sh_p521, sh_shrincs) =
-			Self::sighashes_for_leaf(&built.tx, &spent, &funding_tree.pqc_leaf)?;
-		let sig = self
+		let remote_htlc0 = *self
+			.remote_htlc_shrincs_pubkeys
+			.get(&0)
+			.ok_or(PqChannelError::InvalidState("missing remote htlc pubkey 0"))?;
+		let our_remote_htlc0 = self
 			.signer
-			.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+			.per_commitment_htlc_shrincs_pubkey(0, false)
 			.map_err(|_| PqChannelError::SignerError)?;
+		let built = self.build_commitment_for(
+			false,
+			0,
+			&self.snapshot,
+			remote_rev0,
+			&remote_htlc0,
+			&our_remote_htlc0,
+		)?;
+		let (signature, signer_nonces, musig2_partials, emergency_shrincs_sig) =
+			self.sign_remote_commitment_funding(0, &built.tx)?;
+		let next_nonces = if self.mode == PqChannelMode::HashstoneTree {
+			Some(self.ensure_local_commit_nonces(0)?)
+		} else {
+			None
+		};
 		self.pending_remote_snapshots.insert(0, self.snapshot.clone());
 		Ok(PqFundingCreatedMsg {
 			channel_id: self.channel_id,
 			funding_outpoint,
-			signature: sig.to_wire_bytes(),
+			signature,
+			signer_nonces,
+			musig2_partials,
+			emergency_shrincs_sig,
+			next_nonces,
 		})
 	}
 
@@ -1641,47 +2709,72 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			return Err(PqChannelError::InvalidState("accepter not awaiting funding_created"));
 		}
 		self.funding_outpoint = Some(msg.funding_outpoint);
-		let local_rev0 = self.signer.revocation_hash(0);
-		let local_commit0 = self.build_commitment_for(true, 0, &self.snapshot, local_rev0)?;
-		let funding_tree = self.funding_tree()?;
-		let spent = [self.funding_txout()?];
-		let remote_sig = PqSignature::from_wire_bytes(self.mode, &msg.signature, false)
-			.map_err(PqChannelError::InvalidSignature)?;
-		let remote = self.remote_pubkeys.as_ref().unwrap();
-		let (sh_secp, sh_p521, sh_shrincs) =
-			Self::sighashes_for_leaf(&local_commit0.tx, &spent, &funding_tree.pqc_leaf)?;
-		if !verify_pq_signature(
-			self.mode,
-			&remote.funding_secp,
-			&remote.funding_p521,
-			&remote.funding_shrincs,
-			&sh_secp,
-			&sh_p521,
-			&sh_shrincs,
-			&remote_sig,
-		) {
-			return Err(PqChannelError::InvalidSignature("bad funding_created signature"));
+		if self.mode == PqChannelMode::HashstoneTree {
+			let op_nonces = msg
+				.next_nonces
+				.ok_or(PqChannelError::InvalidState("missing opener commit 0 nonces"))?;
+			self.remote_commit_nonces.insert(0, op_nonces);
 		}
+		let local_rev0 = self.signer.revocation_hash(0);
+		let local_htlc0 = self
+			.signer
+			.per_commitment_htlc_shrincs_pubkey(0, true)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let remote_static_htlc = self.remote_pubkeys.as_ref().unwrap().htlc_shrincs;
+		let local_commit0 = self.build_commitment_for(
+			true,
+			0,
+			&self.snapshot,
+			local_rev0,
+			&local_htlc0,
+			&remote_static_htlc,
+		)?;
+		let (remote_funding_sig, musig2_funding_sigs) = self
+			.verify_and_store_local_commitment_funding(
+				0,
+				&local_commit0.tx,
+				&msg.signature,
+				msg.signer_nonces,
+				msg.musig2_partials,
+				&msg.emergency_shrincs_sig,
+			)?;
 
 		self.latest_local_commitment = Some(StoredLocalCommitment {
 			commitment_number: 0,
 			snapshot: self.snapshot.clone(),
-			remote_funding_sig: remote_sig,
+			remote_htlc_shrincs_pubkey: remote_static_htlc,
+			remote_funding_sig,
+			musig2_funding_sigs,
 			remote_htlc_sigs: new_hash_map(),
+			remote_emergency_htlc_sigs: new_hash_map(),
 		});
 
 		// Sign opener's commitment 0.
 		let remote_rev0 = *self.remote_revocation_hashes.get(&0).unwrap();
-		let remote_commit0 = self.build_commitment_for(false, 0, &self.snapshot, remote_rev0)?;
-		let (r_sh_secp, r_sh_p521, r_sh_shrincs) =
-			Self::sighashes_for_leaf(&remote_commit0.tx, &spent, &funding_tree.pqc_leaf)?;
-		let our_sig = self
+		let remote_htlc0 = *self.remote_htlc_shrincs_pubkeys.get(&0).unwrap();
+		let our_remote_htlc0 = self
 			.signer
-			.sign_p2mr_input(PqRole::Funding, &r_sh_secp, &r_sh_p521, &r_sh_shrincs, false)
+			.per_commitment_htlc_shrincs_pubkey(0, false)
 			.map_err(|_| PqChannelError::SignerError)?;
+		let remote_commit0 = self.build_commitment_for(
+			false,
+			0,
+			&self.snapshot,
+			remote_rev0,
+			&remote_htlc0,
+			&our_remote_htlc0,
+		)?;
+		let (signature, signer_nonces, musig2_partials, emergency_shrincs_sig) =
+			self.sign_remote_commitment_funding(0, &remote_commit0.tx)?;
 		self.pending_remote_snapshots.insert(0, self.snapshot.clone());
 		self.phase = PqChannelPhase::AwaitingReady;
-		Ok(PqFundingSignedMsg { channel_id: self.channel_id, signature: our_sig.to_wire_bytes() })
+		Ok(PqFundingSignedMsg {
+			channel_id: self.channel_id,
+			signature,
+			signer_nonces,
+			musig2_partials,
+			emergency_shrincs_sig,
+		})
 	}
 
 	/// Opener: verifies accepter's `pq_funding_signed` on local commitment 0.
@@ -1692,59 +2785,92 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			return Err(PqChannelError::InvalidState("opener not awaiting funding_signed"));
 		}
 		let local_rev0 = self.signer.revocation_hash(0);
-		let local_commit0 = self.build_commitment_for(true, 0, &self.snapshot, local_rev0)?;
-		let funding_tree = self.funding_tree()?;
-		let spent = [self.funding_txout()?];
-		let remote_sig = PqSignature::from_wire_bytes(self.mode, &msg.signature, false)
-			.map_err(PqChannelError::InvalidSignature)?;
-		let remote = self.remote_pubkeys.as_ref().unwrap();
-		let (sh_secp, sh_p521, sh_shrincs) =
-			Self::sighashes_for_leaf(&local_commit0.tx, &spent, &funding_tree.pqc_leaf)?;
-		if !verify_pq_signature(
-			self.mode,
-			&remote.funding_secp,
-			&remote.funding_p521,
-			&remote.funding_shrincs,
-			&sh_secp,
-			&sh_p521,
-			&sh_shrincs,
-			&remote_sig,
-		) {
-			return Err(PqChannelError::InvalidSignature("bad funding_signed signature"));
-		}
+		let local_htlc0 = self
+			.signer
+			.per_commitment_htlc_shrincs_pubkey(0, true)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let remote_static_htlc = self.remote_pubkeys.as_ref().unwrap().htlc_shrincs;
+		let local_commit0 = self.build_commitment_for(
+			true,
+			0,
+			&self.snapshot,
+			local_rev0,
+			&local_htlc0,
+			&remote_static_htlc,
+		)?;
+		let (remote_funding_sig, musig2_funding_sigs) = self
+			.verify_and_store_local_commitment_funding(
+				0,
+				&local_commit0.tx,
+				&msg.signature,
+				msg.signer_nonces,
+				msg.musig2_partials,
+				&msg.emergency_shrincs_sig,
+			)?;
 		self.latest_local_commitment = Some(StoredLocalCommitment {
 			commitment_number: 0,
 			snapshot: self.snapshot.clone(),
-			remote_funding_sig: remote_sig,
+			remote_htlc_shrincs_pubkey: remote_static_htlc,
+			remote_funding_sig,
+			musig2_funding_sigs,
 			remote_htlc_sigs: new_hash_map(),
+			remote_emergency_htlc_sigs: new_hash_map(),
 		});
 		self.phase = PqChannelPhase::AwaitingReady;
 		Ok(())
 	}
 
-	/// Produces `pq_channel_ready` carrying `revocation_hash(1)`.
-	pub fn build_channel_ready(&self) -> Result<PqChannelReadyMsg, PqChannelError> {
-		if self.phase != PqChannelPhase::AwaitingReady {
+	/// Produces `pq_channel_ready` carrying `revocation_hash(1)`, per-commitment HTLC key 1,
+	/// and dual-leaf MuSig2 nonces for local commitment 1 (`HashstoneTree`).
+	pub fn build_channel_ready(&mut self) -> Result<PqChannelReadyMsg, PqChannelError> {
+		if self.phase != PqChannelPhase::AwaitingReady && self.phase != PqChannelPhase::Normal {
 			return Err(PqChannelError::InvalidState("not awaiting channel_ready"));
 		}
+		let next_htlc_shrincs_pubkey = self
+			.signer
+			.per_commitment_htlc_shrincs_pubkey(1, true)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let next_nonces = if self.mode == PqChannelMode::HashstoneTree {
+			Some(self.ensure_local_commit_nonces(1)?)
+		} else {
+			None
+		};
 		Ok(PqChannelReadyMsg {
 			channel_id: self.channel_id,
 			next_revocation_hash: self.signer.revocation_hash(1),
+			next_htlc_shrincs_pubkey,
+			next_nonces,
 		})
 	}
 
-	/// Processes counterparty's `pq_channel_ready`, storing `remote_revocation_hash(1)` and
-	/// transitioning to [`PqChannelPhase::Normal`].
+	/// Processes counterparty's `pq_channel_ready`, storing `remote_revocation_hash(1)`,
+	/// per-commitment HTLC key 1, MuSig2 nonces 1, and transitioning to [`PqChannelPhase::Normal`]
+	/// with deterministic initial turn assignment.
 	pub fn receive_channel_ready(&mut self, msg: &PqChannelReadyMsg) -> Result<(), PqChannelError> {
 		if self.phase != PqChannelPhase::AwaitingReady {
 			return Err(PqChannelError::InvalidState("not awaiting channel_ready"));
 		}
 		self.remote_revocation_hashes.insert(1, msg.next_revocation_hash);
+		self.remote_htlc_shrincs_pubkeys.insert(1, msg.next_htlc_shrincs_pubkey);
+		if self.mode == PqChannelMode::HashstoneTree {
+			let nonces = msg
+				.next_nonces
+				.ok_or(PqChannelError::InvalidState("missing next_nonces in channel_ready"))?;
+			self.remote_commit_nonces.insert(1, nonces);
+		}
+		self.turn_state = if self.compute_initial_turn_holder() {
+			PqTurnState::HoldIdle
+		} else {
+			PqTurnState::WaitIdle
+		};
 		self.phase = PqChannelPhase::Normal;
 		Ok(())
 	}
 
-	/// Adds an HTLC to the channel snapshot, enforcing `max_accepted_htlcs <= 44` per direction.
+	/// Adds an HTLC to the channel snapshot, enforcing `max_accepted_htlcs` per direction.
+	///
+	/// Opener HTLCs receive even IDs (`0, 2, 4, ...`) and accepter HTLCs receive odd IDs
+	/// (`1, 3, 5, ...`), eliminating ID collisions across turn-based queuing.
 	pub fn add_htlc(
 		&mut self, offered_by_opener: bool, amount_msat: u64, payment_hash: PaymentHash,
 		cltv_expiry: u32,
@@ -1766,8 +2892,15 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			return Err(PqChannelError::InsufficientBalance);
 		}
 		*bal -= amount_msat;
-		let id = self.next_htlc_id;
-		self.next_htlc_id += 1;
+		let id = if offered_by_opener {
+			let id = self.next_opener_htlc_id;
+			self.next_opener_htlc_id += 2;
+			id
+		} else {
+			let id = self.next_accepter_htlc_id;
+			self.next_accepter_htlc_id += 2;
+			id
+		};
 		self.snapshot.htlcs.push(PqHtlc {
 			id,
 			offered_by_opener,
@@ -1775,6 +2908,11 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			payment_hash,
 			cltv_expiry,
 		});
+		if offered_by_opener == self.is_opener && self.turn_state == PqTurnState::HoldIdle {
+			self.turn_state = PqTurnState::Building;
+		} else if offered_by_opener != self.is_opener && self.turn_state == PqTurnState::WaitIdle {
+			self.turn_state = PqTurnState::Following;
+		}
 		Ok(id)
 	}
 
@@ -1798,6 +2936,11 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		} else {
 			self.snapshot.opener_msat += htlc.amount_msat;
 		}
+		if self.turn_state == PqTurnState::HoldIdle {
+			self.turn_state = PqTurnState::Building;
+		} else if self.turn_state == PqTurnState::WaitIdle {
+			self.turn_state = PqTurnState::Following;
+		}
 		Ok(())
 	}
 
@@ -1815,11 +2958,20 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		} else {
 			self.snapshot.accepter_msat += htlc.amount_msat;
 		}
+		if self.turn_state == PqTurnState::HoldIdle {
+			self.turn_state = PqTurnState::Building;
+		} else if self.turn_state == PqTurnState::WaitIdle {
+			self.turn_state = PqTurnState::Following;
+		}
 		Ok(())
 	}
 
 	/// Signs the counterparty's next TRUC v3 commitment (`remote_commit_num + 1`) and all of its
 	/// non-trimmed HTLC-timeout / HTLC-success transactions.
+	///
+	/// For [`PqChannelMode::HashstoneTree`], ALWAYS dual-signs BOTH the fast ECC leaf and the
+	/// triple-bagged PQ emergency leaf (funding + every HTLC) using exact leaf `commitment_number`
+	/// and per-commitment depth-8 SHRINCS HTLC keys. Caches the exact message for reconnect replay.
 	pub fn sign_next_remote_commitment(&mut self) -> Result<PqCommitmentSignedMsg, PqChannelError> {
 		if self.phase != PqChannelPhase::Normal {
 			return Err(PqChannelError::InvalidState("channel not in Normal phase"));
@@ -1828,23 +2980,32 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		let remote_rev = *self.remote_revocation_hashes.get(&next_num).ok_or(
 			PqChannelError::InvalidState("missing remote revocation hash for next commit"),
 		)?;
-		let built = self.build_commitment_for(false, next_num, &self.snapshot, remote_rev)?;
-		let funding_tree = self.funding_tree()?;
-		let spent = [self.funding_txout()?];
-		let (sh_secp, sh_p521, sh_shrincs) =
-			Self::sighashes_for_leaf(&built.tx, &spent, &funding_tree.pqc_leaf)?;
-		let funding_sig = self
+		let remote_htlc_pk = *self.remote_htlc_shrincs_pubkeys.get(&next_num).ok_or(
+			PqChannelError::InvalidState("missing remote per-commit HTLC pubkey"),
+		)?;
+		let signer_htlc_shrincs_pubkey = self
 			.signer
-			.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+			.per_commitment_htlc_shrincs_pubkey(next_num, false)
 			.map_err(|_| PqChannelError::SignerError)?;
+		let built = self.build_commitment_for(
+			false,
+			next_num,
+			&self.snapshot,
+			remote_rev,
+			&remote_htlc_pk,
+			&signer_htlc_shrincs_pubkey,
+		)?;
+		let (signature, signer_nonces, musig2_partials, emergency_shrincs_sig) =
+			self.sign_remote_commitment_funding(next_num, &built.tx)?;
 
 		let commit_txid = built.tx.compute_txid();
 		let to_local_spk = self.to_local_spk_for(false, remote_rev)?;
 
 		let mut htlc_signatures: Vec<(u64, Vec<u8>)> = Vec::new();
+		let mut emergency_htlc_signatures: Vec<(u64, Vec<u8>)> = Vec::new();
+		let mut htlc_slot: u8 = 0;
 		for (vout, out) in built.outputs.iter().enumerate() {
 			if let PqCommitmentOutputKind::Htlc { htlc, tree } = &out.kind {
-				// Find matching HTLC id in snapshot.
 				let h_id = self
 					.snapshot
 					.htlcs
@@ -1867,24 +3028,79 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 				let h_spent = [built.tx.output[vout].clone()];
 				let (h_sh_secp, h_sh_p521, h_sh_shrincs) =
 					Self::sighashes_for_leaf(&htlc_tx, &h_spent, leaf)?;
+				// Even leaf `2 * htlc_slot` is dedicated to 2-of-2 HTLC pre-signing on peer commit.
+				let leaf_idx = htlc_slot.checked_mul(2).ok_or(PqChannelError::TooManyHtlcs)?;
 				let h_sig = self
 					.signer
-					.sign_p2mr_input(PqRole::Htlc, &h_sh_secp, &h_sh_p521, &h_sh_shrincs, false)
+					.sign_per_commitment_htlc_input(
+						next_num,
+						false,
+						leaf_idx,
+						false,
+						&h_sh_secp,
+						&h_sh_p521,
+						&h_sh_shrincs,
+						false,
+					)
 					.map_err(|_| PqChannelError::SignerError)?;
 				htlc_signatures.push((h_id, h_sig.to_wire_bytes()));
+
+				// On HashstoneTree, ALSO sign the triple-bagged emergency HTLC leaf!
+				if self.mode == PqChannelMode::HashstoneTree {
+					let emerg_leaf = if htlc.offered {
+						tree.emergency_timeout_leaf.as_ref()
+					} else {
+						tree.emergency_success_leaf.as_ref()
+					}
+					.ok_or(PqChannelError::InvalidState("missing emergency HTLC leaf"))?;
+					let (eh_secp, eh_p521, eh_shrincs) =
+						Self::sighashes_for_leaf(&htlc_tx, &h_spent, emerg_leaf)?;
+					let eh_sig = self
+						.signer
+						.sign_per_commitment_htlc_input(
+							next_num,
+							false,
+							leaf_idx,
+							true,
+							&eh_secp,
+							&eh_p521,
+							&eh_shrincs,
+							false,
+						)
+						.map_err(|_| PqChannelError::SignerError)?;
+					emergency_htlc_signatures.push((h_id, eh_sig.to_wire_bytes()));
+				}
+				htlc_slot = htlc_slot.checked_add(1).ok_or(PqChannelError::TooManyHtlcs)?;
 			}
 		}
 		htlc_signatures.sort_by_key(|(hid, _)| *hid);
+		emergency_htlc_signatures.sort_by_key(|(hid, _)| *hid);
 
 		self.remote_commit_num = next_num;
 		self.pending_remote_snapshots.insert(next_num, self.snapshot.clone());
+		match self.turn_state {
+			PqTurnState::HoldIdle | PqTurnState::Building => {
+				self.turn_state = PqTurnState::Signed;
+			},
+			PqTurnState::WaitIdle | PqTurnState::Following => {
+				self.turn_state = PqTurnState::Answered;
+			},
+			_ => {},
+		}
 
-		Ok(PqCommitmentSignedMsg {
+		let msg = PqCommitmentSignedMsg {
 			channel_id: self.channel_id,
 			commitment_number: next_num,
-			signature: funding_sig.to_wire_bytes(),
+			signature,
+			signer_nonces,
+			musig2_partials,
+			emergency_shrincs_sig,
+			signer_htlc_shrincs_pubkey,
 			htlc_signatures,
-		})
+			emergency_htlc_signatures,
+		};
+		self.cached_last_commitment_signed = Some(msg.clone());
+		Ok(msg)
 	}
 
 	fn to_local_spk_for(
@@ -1916,7 +3132,8 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 	}
 
 	/// Verifies counterparty's `pq_commitment_signed` (all required signature legs on funding
-	/// and every HTLC), updates our stored local commitment, and revokes the previous local
+	/// and every HTLC, including both fast MuSig2 and triple-bagged PQ emergency leaves on
+	/// `HashstoneTree`), updates our stored local commitment, and revokes the previous local
 	/// commitment via `pq_revoke_and_ack`.
 	pub fn receive_commitment_signed(
 		&mut self, msg: &PqCommitmentSignedMsg,
@@ -1929,33 +3146,38 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			return Err(PqChannelError::InvalidState("unexpected commitment number"));
 		}
 		let local_rev = self.signer.revocation_hash(expected_num);
-		let built = self.build_commitment_for(true, expected_num, &self.snapshot, local_rev)?;
-		let funding_tree = self.funding_tree()?;
-		let spent = [self.funding_txout()?];
+		let local_htlc_pk = self
+			.signer
+			.per_commitment_htlc_shrincs_pubkey(expected_num, true)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let built = self.build_commitment_for(
+			true,
+			expected_num,
+			&self.snapshot,
+			local_rev,
+			&local_htlc_pk,
+			&msg.signer_htlc_shrincs_pubkey,
+		)?;
+
+		let (remote_funding_sig, musig2_funding_sigs) = self
+			.verify_and_store_local_commitment_funding(
+				expected_num,
+				&built.tx,
+				&msg.signature,
+				msg.signer_nonces,
+				msg.musig2_partials,
+				&msg.emergency_shrincs_sig,
+			)?;
+
 		let remote = self.remote_pubkeys.as_ref().unwrap();
-
-		let funding_sig = PqSignature::from_wire_bytes(self.mode, &msg.signature, false)
-			.map_err(PqChannelError::InvalidSignature)?;
-		let (sh_secp, sh_p521, sh_shrincs) =
-			Self::sighashes_for_leaf(&built.tx, &spent, &funding_tree.pqc_leaf)?;
-		if !verify_pq_signature(
-			self.mode,
-			&remote.funding_secp,
-			&remote.funding_p521,
-			&remote.funding_shrincs,
-			&sh_secp,
-			&sh_p521,
-			&sh_shrincs,
-			&funding_sig,
-		) {
-			return Err(PqChannelError::InvalidSignature("bad commitment funding signature"));
-		}
-
 		let commit_txid = built.tx.compute_txid();
 		let to_local_spk = self.to_local_spk_for(true, local_rev)?;
 		let sig_map: HashMap<u64, &Vec<u8>> =
 			msg.htlc_signatures.iter().map(|(id, sig)| (*id, sig)).collect();
+		let emerg_sig_map: HashMap<u64, &Vec<u8>> =
+			msg.emergency_htlc_signatures.iter().map(|(id, sig)| (*id, sig)).collect();
 		let mut verified_htlc_sigs: HashMap<u64, PqSignature> = new_hash_map();
+		let mut verified_emergency_htlc_sigs: HashMap<u64, PqSignature> = new_hash_map();
 
 		for (vout, out) in built.outputs.iter().enumerate() {
 			if let PqCommitmentOutputKind::Htlc { htlc, tree } = &out.kind {
@@ -1990,7 +3212,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 					self.mode,
 					&remote.htlc_secp,
 					&remote.htlc_p521,
-					&remote.htlc_shrincs,
+					&msg.signer_htlc_shrincs_pubkey,
 					&h_sh_secp,
 					&h_sh_p521,
 					&h_sh_shrincs,
@@ -1999,11 +3221,54 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 					return Err(PqChannelError::InvalidSignature("bad HTLC signature"));
 				}
 				verified_htlc_sigs.insert(h_id, parsed_sig);
+
+				if self.mode == PqChannelMode::HashstoneTree {
+					let raw_esig = emerg_sig_map.get(&h_id).ok_or(
+						PqChannelError::InvalidSignature("missing emergency HTLC signature"),
+					)?;
+					let parsed_esig = PqSignature::from_wire_bytes(self.mode, raw_esig, false)
+						.map_err(PqChannelError::InvalidSignature)?;
+					if !matches!(parsed_esig, PqSignature::TripleBagged { .. }) {
+						return Err(PqChannelError::InvalidSignature(
+							"emergency HTLC signature must be triple-bagged",
+						));
+					}
+					let emerg_leaf = if htlc.offered {
+						tree.emergency_timeout_leaf.as_ref()
+					} else {
+						tree.emergency_success_leaf.as_ref()
+					}
+					.ok_or(PqChannelError::InvalidState("missing emergency HTLC leaf"))?;
+					let (eh_secp, eh_p521, eh_shrincs) =
+						Self::sighashes_for_leaf(&htlc_tx, &h_spent, emerg_leaf)?;
+					if !verify_pq_signature(
+						self.mode,
+						&remote.htlc_secp,
+						&remote.htlc_p521,
+						&msg.signer_htlc_shrincs_pubkey,
+						&eh_secp,
+						&eh_p521,
+						&eh_shrincs,
+						&parsed_esig,
+					) {
+						return Err(PqChannelError::InvalidSignature(
+							"bad emergency HTLC signature",
+						));
+					}
+					verified_emergency_htlc_sigs.insert(h_id, parsed_esig);
+				}
 			}
 		}
 
 		if verified_htlc_sigs.len() != msg.htlc_signatures.len() {
 			return Err(PqChannelError::InvalidSignature("unexpected extra HTLC signatures"));
+		}
+		if self.mode == PqChannelMode::HashstoneTree
+			&& verified_emergency_htlc_sigs.len() != msg.emergency_htlc_signatures.len()
+		{
+			return Err(PqChannelError::InvalidSignature(
+				"unexpected extra emergency HTLC signatures",
+			));
 		}
 
 		let revoked_num = self.local_commit_num;
@@ -2011,20 +3276,44 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		self.latest_local_commitment = Some(StoredLocalCommitment {
 			commitment_number: expected_num,
 			snapshot: self.snapshot.clone(),
-			remote_funding_sig: funding_sig,
+			remote_htlc_shrincs_pubkey: msg.signer_htlc_shrincs_pubkey,
+			remote_funding_sig,
+			musig2_funding_sigs,
 			remote_htlc_sigs: verified_htlc_sigs,
+			remote_emergency_htlc_sigs: verified_emergency_htlc_sigs,
 		});
 
-		Ok(PqRevokeAndAckMsg {
+		if self.turn_state == PqTurnState::Revoked {
+			self.turn_state = PqTurnState::HoldIdle;
+		} else if self.turn_state == PqTurnState::WaitIdle {
+			self.turn_state = PqTurnState::Following;
+		}
+
+		let next_commit = expected_num + 1;
+		let next_htlc_shrincs_pubkey = self
+			.signer
+			.per_commitment_htlc_shrincs_pubkey(next_commit, true)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let next_nonces = if self.mode == PqChannelMode::HashstoneTree {
+			Some(self.ensure_local_commit_nonces(next_commit)?)
+		} else {
+			None
+		};
+		let raa = PqRevokeAndAckMsg {
 			channel_id: self.channel_id,
 			revoked_commitment_number: revoked_num,
 			per_commitment_secret: self.signer.per_commitment_secret(revoked_num),
-			next_revocation_hash: self.signer.revocation_hash(expected_num + 1),
-		})
+			next_revocation_hash: self.signer.revocation_hash(next_commit),
+			next_htlc_shrincs_pubkey,
+			next_nonces,
+		};
+		self.cached_last_revoke_and_ack = Some(raa.clone());
+		Ok(raa)
 	}
 
 	/// Verifies counterparty's `pq_revoke_and_ack`, stores the revealed revocation preimage
-	/// for breach monitoring, and records the counterparty's next revocation hash.
+	/// for breach monitoring, and records the counterparty's next revocation hash, HTLC key,
+	/// and MuSig2 nonces.
 	pub fn receive_revoke_and_ack(
 		&mut self, msg: &PqRevokeAndAckMsg,
 	) -> Result<(), PqChannelError> {
@@ -2035,19 +3324,41 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		if revocation_hash_from_secret(&msg.per_commitment_secret) != expected_hash {
 			return Err(PqChannelError::InvalidRevocationSecret);
 		}
+		self.last_remote_per_commitment_secret = msg.per_commitment_secret;
+		if msg.revoked_commitment_number + 1 > self.next_remote_revocation_number {
+			self.next_remote_revocation_number = msg.revoked_commitment_number + 1;
+		}
 		if let Some(revoked_snapshot) =
 			self.pending_remote_snapshots.remove(&msg.revoked_commitment_number)
 		{
+			let remote_htlc_pk = self
+				.remote_htlc_shrincs_pubkeys
+				.get(&msg.revoked_commitment_number)
+				.copied()
+				.unwrap_or_else(|| self.remote_pubkeys.as_ref().unwrap().htlc_shrincs);
 			self.revoked_remote_commitments.insert(
 				msg.revoked_commitment_number,
 				RevokedRemoteCommitment {
 					per_commitment_secret: msg.per_commitment_secret,
 					snapshot: revoked_snapshot,
+					remote_htlc_shrincs_pubkey: remote_htlc_pk,
 				},
 			);
 		}
-		self.remote_revocation_hashes
-			.insert(msg.revoked_commitment_number + 2, msg.next_revocation_hash);
+		let next_remote = msg.revoked_commitment_number + 2;
+		self.remote_revocation_hashes.insert(next_remote, msg.next_revocation_hash);
+		self.remote_htlc_shrincs_pubkeys.insert(next_remote, msg.next_htlc_shrincs_pubkey);
+		if self.mode == PqChannelMode::HashstoneTree {
+			let nonces = msg
+				.next_nonces
+				.ok_or(PqChannelError::InvalidState("missing next_nonces in revoke_and_ack"))?;
+			self.remote_commit_nonces.insert(next_remote, nonces);
+		}
+		match self.turn_state {
+			PqTurnState::Signed => self.turn_state = PqTurnState::Revoked,
+			PqTurnState::Answered => self.turn_state = PqTurnState::WaitIdle,
+			_ => {},
+		}
 		Ok(())
 	}
 
@@ -2074,12 +3385,52 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		remote.funding_gen = new_funding_gen;
 		self.funding_outpoint = Some(new_funding_outpoint);
 		self.funding_satoshis = new_funding_satoshis;
+		self.local_commit_nonces.clear();
+		self.remote_commit_nonces.clear();
+		self.local_closing_nonce = None;
+		self.remote_closing_nonces = None;
+		self.local_closing_musig2_cache = None;
 		self.funding_tree()
 	}
 
-	/// Signs a cooperative closing transaction spending the 2-of-2 P2MR funding outpoint.
-	pub fn sign_closing_tx(
-		&self, fee_satoshis: u64, opener_spk: ScriptBuf, accepter_spk: ScriptBuf,
+	/// Generates (or returns cached) local dual-leaf MuSig2 nonces for cooperative close on
+	/// [`PqChannelMode::HashstoneTree`] (`Ok(None)` for non-MuSig2 modes).
+	pub fn prepare_closing_nonces(&mut self) -> Result<Option<DualLeafMusig2Nonces>, PqChannelError> {
+		if self.mode != PqChannelMode::HashstoneTree {
+			return Ok(None);
+		}
+		if let Some((_, pub_nonces)) = self.local_closing_nonce {
+			return Ok(Some(pub_nonces));
+		}
+		let remote = self
+			.remote_pubkeys
+			.as_ref()
+			.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+		let (handle, pub_nonces) = self
+			.signer
+			.create_funding_musig2_nonces(&remote.funding_secp, &remote.funding_p521)
+			.map_err(|_| PqChannelError::SignerError)?;
+		self.local_closing_nonce = Some((handle, pub_nonces));
+		Ok(Some(pub_nonces))
+	}
+
+	/// Records the counterparty's dual-leaf MuSig2 closing nonces from `pq_shutdown`.
+	pub fn receive_remote_closing_nonces(
+		&mut self, nonces: DualLeafMusig2Nonces,
+	) -> Result<(), PqChannelError> {
+		self.remote_closing_nonces = Some(nonces);
+		Ok(())
+	}
+
+	/// Signs a cooperative closing transaction for `close_attempt` (`0` = `564 B` shallow leaf,
+	/// `1` = `580 B` RBF #1, etc.).
+	///
+	/// For [`PqChannelMode::HashstoneTree`], signs BOTH fast MuSig2 and triple-bagged emergency
+	/// MuSig2 + `564 B` SHRINCS closing leaf (requires [`Self::prepare_closing_nonces`] and
+	/// [`Self::receive_remote_closing_nonces`] to have completed).
+	pub fn sign_closing_tx_attempt(
+		&mut self, fee_satoshis: u64, close_attempt: u8, opener_spk: ScriptBuf,
+		accepter_spk: ScriptBuf, force_stateless: bool,
 	) -> Result<PqClosingSignedMsg, PqChannelError> {
 		if !self.snapshot.htlcs.is_empty() {
 			return Err(PqChannelError::InvalidState(
@@ -2105,83 +3456,118 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		let spent = [self.funding_txout()?];
 		let (sh_secp, sh_p521, sh_shrincs) =
 			Self::sighashes_for_leaf(&tx, &spent, &funding_tree.pqc_leaf)?;
+
+		if self.mode == PqChannelMode::HashstoneTree {
+			if let Some((f, a, partials, ref emerg_s)) = self.local_closing_musig2_cache {
+				if f == fee_satoshis && a == close_attempt {
+					return Ok(PqClosingSignedMsg {
+						channel_id: self.channel_id,
+						fee_satoshis,
+						close_attempt,
+						signature: Vec::new(),
+						musig2_partials: Some(partials),
+						emergency_shrincs_sig: emerg_s.clone(),
+					});
+				}
+			}
+			let emergency_leaf = funding_tree
+				.emergency_leaf
+				.as_ref()
+				.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+			let (emerg_secp, emerg_p521, emerg_shrincs) =
+				Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
+			let (local_handle, _) = self
+				.local_closing_nonce
+				.ok_or(PqChannelError::InvalidState("missing local closing MuSig2 nonces"))?;
+			let remote_nonces = self
+				.remote_closing_nonces
+				.ok_or(PqChannelError::InvalidState("missing remote closing MuSig2 nonces"))?;
+			let remote = self
+				.remote_pubkeys
+				.as_ref()
+				.ok_or(PqChannelError::InvalidState("remote pubkeys unset"))?;
+			let partials = self
+				.signer
+				.sign_funding_musig2_partials(
+					local_handle,
+					&remote.funding_secp,
+					&remote.funding_p521,
+					&remote_nonces,
+					&sh_secp,
+					&sh_p521,
+					&emerg_secp,
+					&emerg_p521,
+				)
+				.map_err(|_| PqChannelError::SignerError)?;
+			let emerg_shrincs_sig = self
+				.signer
+				.sign_closing_funding_shrincs(close_attempt, &emerg_shrincs, force_stateless)
+				.map_err(|_| PqChannelError::SignerError)?;
+			self.local_closing_musig2_cache =
+				Some((fee_satoshis, close_attempt, partials, emerg_shrincs_sig.clone()));
+			return Ok(PqClosingSignedMsg {
+				channel_id: self.channel_id,
+				fee_satoshis,
+				close_attempt,
+				signature: Vec::new(),
+				musig2_partials: Some(partials),
+				emergency_shrincs_sig: emerg_shrincs_sig,
+			});
+		}
+
 		let sig = self
 			.signer
-			.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+			.sign_funding_p2mr_input(
+				PqFundingLeafKind::Closing(close_attempt),
+				&sh_secp,
+				&sh_p521,
+				&sh_shrincs,
+				force_stateless,
+			)
 			.map_err(|_| PqChannelError::SignerError)?;
 		Ok(PqClosingSignedMsg {
 			channel_id: self.channel_id,
 			fee_satoshis,
+			close_attempt,
 			signature: sig.to_wire_bytes(),
+			musig2_partials: None,
+			emergency_shrincs_sig: Vec::new(),
 		})
 	}
 
-	/// Signs a cooperative closing transaction through the SHRINCS quantum-emergency fallback
-	/// leaf of a [`PqChannelMode::HashstoneTree`] channel.
+	/// Signs cooperative closing transaction attempt 0 (`564 B` shallow closing leaf).
+	pub fn sign_closing_tx(
+		&mut self, fee_satoshis: u64, opener_spk: ScriptBuf, accepter_spk: ScriptBuf,
+	) -> Result<PqClosingSignedMsg, PqChannelError> {
+		self.sign_closing_tx_attempt(fee_satoshis, 0, opener_spk, accepter_spk, false)
+	}
+
+	/// Signs cooperative closing transaction attempt 0 for the triple-bagged quantum-emergency
+	/// leaf of a [`PqChannelMode::HashstoneTree`] channel (carries both MuSig2 partials and
+	/// the `564 B` unbalanced closing SHRINCS signature).
 	pub fn sign_emergency_closing_tx(
-		&self, fee_satoshis: u64, opener_spk: ScriptBuf, accepter_spk: ScriptBuf,
+		&mut self, fee_satoshis: u64, opener_spk: ScriptBuf, accepter_spk: ScriptBuf,
 		force_stateless: bool,
 	) -> Result<PqClosingSignedMsg, PqChannelError> {
 		if self.mode != PqChannelMode::HashstoneTree {
 			return Err(PqChannelError::InvalidChannelType);
 		}
-		if !self.snapshot.htlcs.is_empty() {
-			return Err(PqChannelError::InvalidState(
-				"cannot cooperatively close with active HTLCs",
-			));
-		}
-		let funding_outpoint =
-			self.funding_outpoint.ok_or(PqChannelError::InvalidState("funding outpoint unset"))?;
-		let opener_sat = (self.snapshot.opener_msat / 1000)
-			.checked_sub(fee_satoshis)
-			.ok_or(PqChannelError::InsufficientBalance)?;
-		let accepter_sat = self.snapshot.accepter_msat / 1000;
-		let dust = self.local_dust_limit_sat.max(self.remote_dust_limit_sat);
-		let tx = build_closing_transaction(
-			funding_outpoint,
-			opener_sat,
-			opener_spk,
-			accepter_sat,
-			accepter_spk,
-			dust,
-		);
-		let funding_tree = self.funding_tree()?;
-		let emergency_leaf = funding_tree
-			.emergency_leaf
-			.as_ref()
-			.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
-		let spent = [self.funding_txout()?];
-		let sh_shrincs =
-			p2mr_sighash_shrincs(&tx, &spent, 0, emergency_leaf, TapSighashType::Default)
-				.map_err(|_| PqChannelError::SignerError)?;
-		let sig = self
-			.signer
-			.sign_p2mr_emergency_input(PqRole::Funding, &sh_shrincs, force_stateless)
-			.map_err(|_| PqChannelError::SignerError)?;
-		Ok(PqClosingSignedMsg {
-			channel_id: self.channel_id,
-			fee_satoshis,
-			signature: sig.to_wire_bytes(),
-		})
+		self.sign_closing_tx_attempt(fee_satoshis, 0, opener_spk, accepter_spk, force_stateless)
 	}
 
 	/// Verifies counterparty's `pq_closing_signed`, signs locally, and returns the fully
 	/// witnessed cooperative closing transaction.
-	///
-	/// For [`PqChannelMode::HashstoneTree`], automatically selects the SHRINCS quantum-emergency
-	/// fallback leaf when `remote_msg` carries a `ShrincsOnly` signature.
 	pub fn finalize_closing_tx(
 		&mut self, opener_spk: ScriptBuf, accepter_spk: ScriptBuf, remote_msg: &PqClosingSignedMsg,
 	) -> Result<Transaction, PqChannelError> {
-		self.finalize_closing_tx_with_local_sig(opener_spk, accepter_spk, remote_msg, None)
+		self.finalize_closing_tx_with_options(opener_spk, accepter_spk, remote_msg, None, false)
 	}
 
-	/// Variant of [`Self::finalize_closing_tx`] that reuses a previously computed `local_sig`
-	/// (when the caller already signed and sent `pq_closing_signed` for this exact tx), avoiding
-	/// spending a second stateful SHRINCS signature on the same closing transaction.
-	pub fn finalize_closing_tx_with_local_sig(
+	/// Variant of [`Self::finalize_closing_tx`] reusing a previously computed `local_sig`
+	/// (for single-leaf modes) and supporting `use_emergency_pq` on [`PqChannelMode::HashstoneTree`].
+	pub fn finalize_closing_tx_with_options(
 		&mut self, opener_spk: ScriptBuf, accepter_spk: ScriptBuf, remote_msg: &PqClosingSignedMsg,
-		local_sig_override: Option<&PqSignature>,
+		local_sig_override: Option<&PqSignature>, use_emergency_pq: bool,
 	) -> Result<Transaction, PqChannelError> {
 		if !self.snapshot.htlcs.is_empty() {
 			return Err(PqChannelError::InvalidState(
@@ -2198,25 +3584,104 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		let mut tx = build_closing_transaction(
 			funding_outpoint,
 			opener_sat,
-			opener_spk,
+			opener_spk.clone(),
 			accepter_sat,
-			accepter_spk,
+			accepter_spk.clone(),
 			dust,
 		);
 		let funding_tree = self.funding_tree()?;
 		let spent = [self.funding_txout()?];
-		let remote_sig = PqSignature::from_wire_bytes(self.mode, &remote_msg.signature, false)
-			.map_err(PqChannelError::InvalidSignature)?;
-		let use_emergency = self.mode == PqChannelMode::HashstoneTree
-			&& matches!(remote_sig, PqSignature::ShrincsOnly(_));
-		let active_leaf = if use_emergency {
-			funding_tree
+
+		if self.mode == PqChannelMode::HashstoneTree {
+			let remote_partials = remote_msg
+				.musig2_partials
+				.ok_or(PqChannelError::InvalidSignature("missing closing MuSig2 partials"))?;
+			let emergency_leaf = funding_tree
 				.emergency_leaf
 				.as_ref()
-				.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?
-		} else {
-			&funding_tree.pqc_leaf
-		};
+				.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+			let (fast_secp, fast_p521, _) =
+				Self::sighashes_for_leaf(&tx, &spent, &funding_tree.pqc_leaf)?;
+			let (emerg_secp, emerg_p521, emerg_shrincs) =
+				Self::sighashes_for_leaf(&tx, &spent, emergency_leaf)?;
+
+			// Ensure local partials + SHRINCS sig exist (reuses cache if already signed).
+			let _ = self.sign_closing_tx_attempt(
+				remote_msg.fee_satoshis,
+				remote_msg.close_attempt,
+				opener_spk,
+				accepter_spk,
+				false,
+			)?;
+			let (_, _, local_partials, local_emerg_shrincs) = self
+				.local_closing_musig2_cache
+				.clone()
+				.ok_or(PqChannelError::InvalidState("missing local closing partials"))?;
+			let (_, local_pub_nonces) = self
+				.local_closing_nonce
+				.ok_or(PqChannelError::InvalidState("missing local closing nonces"))?;
+			let remote_pub_nonces = self
+				.remote_closing_nonces
+				.ok_or(PqChannelError::InvalidState("missing remote closing nonces"))?;
+			let local = self.signer.pubkeys();
+			let remote = self.remote_pubkeys.as_ref().unwrap();
+
+			if use_emergency_pq {
+				if !verify_shrincs_signature(
+					&remote.funding_shrincs,
+					&emerg_shrincs,
+					&remote_msg.emergency_shrincs_sig,
+				) {
+					return Err(PqChannelError::InvalidSignature(
+						"bad emergency closing SHRINCS signature",
+					));
+				}
+				let (agg_secp, agg_p521) = combine_dual_ecc_musig2_partials(
+					&local.funding_secp,
+					&remote.funding_secp,
+					&local.funding_p521,
+					&remote.funding_p521,
+					&local_pub_nonces.emergency,
+					&remote_pub_nonces.emergency,
+					&emerg_secp,
+					&emerg_p521,
+					&local_partials.emergency,
+					&remote_partials.emergency,
+				)
+				.map_err(|_| {
+					PqChannelError::InvalidSignature("bad emergency closing MuSig2 partials")
+				})?;
+				let (s1, s2) = if funding_tree.local_first {
+					(local_emerg_shrincs.as_slice(), remote_msg.emergency_shrincs_sig.as_slice())
+				} else {
+					(remote_msg.emergency_shrincs_sig.as_slice(), local_emerg_shrincs.as_slice())
+				};
+				tx.input[0].witness =
+					build_witness_funding_musig2_triple(emergency_leaf, &agg_secp, &agg_p521, s1, s2);
+			} else {
+				let (agg_secp, agg_p521) = combine_dual_ecc_musig2_partials(
+					&local.funding_secp,
+					&remote.funding_secp,
+					&local.funding_p521,
+					&remote.funding_p521,
+					&local_pub_nonces.fast,
+					&remote_pub_nonces.fast,
+					&fast_secp,
+					&fast_p521,
+					&local_partials.fast,
+					&remote_partials.fast,
+				)
+				.map_err(|_| PqChannelError::InvalidSignature("bad fast closing MuSig2 partials"))?;
+				tx.input[0].witness =
+					build_witness_funding_musig2_fast(&funding_tree.pqc_leaf, &agg_secp, &agg_p521);
+			}
+			self.phase = PqChannelPhase::Closed;
+			return Ok(tx);
+		}
+
+		let remote_sig = PqSignature::from_wire_bytes(self.mode, &remote_msg.signature, false)
+			.map_err(PqChannelError::InvalidSignature)?;
+		let active_leaf = &funding_tree.pqc_leaf;
 		let (sh_secp, sh_p521, sh_shrincs) = Self::sighashes_for_leaf(&tx, &spent, active_leaf)?;
 		let remote = self.remote_pubkeys.as_ref().unwrap();
 		if !verify_pq_signature(
@@ -2233,13 +3698,15 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		}
 		let local_sig = match local_sig_override {
 			Some(sig) => sig.clone(),
-			None if use_emergency => self
-				.signer
-				.sign_p2mr_emergency_input(PqRole::Funding, &sh_shrincs, false)
-				.map_err(|_| PqChannelError::SignerError)?,
 			None => self
 				.signer
-				.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
+				.sign_funding_p2mr_input(
+					PqFundingLeafKind::Closing(remote_msg.close_attempt),
+					&sh_secp,
+					&sh_p521,
+					&sh_shrincs,
+					false,
+				)
 				.map_err(|_| PqChannelError::SignerError)?,
 		};
 		let (sig1, sig2) = if funding_tree.local_first {
@@ -2253,41 +3720,131 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		Ok(tx)
 	}
 
-	/// Signs our latest stored TRUC v3 local commitment for emergency unilateral force close
-	/// (supports both stateful `660 B` and stateless `5,777 B` fallback via `force_stateless`),
-	/// together with its P2A anchor outpoint, CSV-delayed `to_local` claim tx, and 2-of-2 HTLC txs.
+	/// Variant of [`Self::finalize_closing_tx`] reusing a previously computed `local_sig`.
+	pub fn finalize_closing_tx_with_local_sig(
+		&mut self, opener_spk: ScriptBuf, accepter_spk: ScriptBuf, remote_msg: &PqClosingSignedMsg,
+		local_sig_override: Option<&PqSignature>,
+	) -> Result<Transaction, PqChannelError> {
+		self.finalize_closing_tx_with_options(
+			opener_spk,
+			accepter_spk,
+			remote_msg,
+			local_sig_override,
+			false,
+		)
+	}
+
+	/// Signs our latest stored TRUC v3 local commitment for unilateral force close via the
+	/// normal leaf (delegates to [`Self::build_holder_force_close_with_emergency`] with
+	/// `use_emergency_pq = false`).
 	pub fn build_holder_force_close(
 		&mut self, destination_spk: ScriptBuf, preimages: &HashMap<PaymentHash, PaymentPreimage>,
 		claim_fee_sat: u64, force_stateless: bool,
+	) -> Result<HolderForceCloseBundle, PqChannelError> {
+		self.build_holder_force_close_with_emergency(
+			destination_spk,
+			preimages,
+			claim_fee_sat,
+			force_stateless,
+			false,
+		)
+	}
+
+	/// Signs our latest stored TRUC v3 local commitment for unilateral force close, selecting
+	/// either the fast ECC leaf (`use_emergency_pq = false`) or the triple-bagged PQ emergency
+	/// leaf (`use_emergency_pq = true`, always ready on [`PqChannelMode::HashstoneTree`] because
+	/// every commitment update dual-signs both leaves!).
+	pub fn build_holder_force_close_with_emergency(
+		&mut self, destination_spk: ScriptBuf, preimages: &HashMap<PaymentHash, PaymentPreimage>,
+		claim_fee_sat: u64, force_stateless: bool, use_emergency_pq: bool,
 	) -> Result<HolderForceCloseBundle, PqChannelError> {
 		let stored = self
 			.latest_local_commitment
 			.clone()
 			.ok_or(PqChannelError::InvalidState("no stored local commitment"))?;
 		let rev_hash = self.signer.revocation_hash(stored.commitment_number);
-		let mut built =
-			self.build_commitment_for(true, stored.commitment_number, &stored.snapshot, rev_hash)?;
+		let local_htlc_pk = self
+			.signer
+			.per_commitment_htlc_shrincs_pubkey(stored.commitment_number, true)
+			.map_err(|_| PqChannelError::SignerError)?;
+		let mut built = self.build_commitment_for(
+			true,
+			stored.commitment_number,
+			&stored.snapshot,
+			rev_hash,
+			&local_htlc_pk,
+			&stored.remote_htlc_shrincs_pubkey,
+		)?;
 		let funding_tree = self.funding_tree()?;
 		let spent = [self.funding_txout()?];
-		let (sh_secp, sh_p521, sh_shrincs) =
-			Self::sighashes_for_leaf(&built.tx, &spent, &funding_tree.pqc_leaf)?;
-		let local_sig = self
-			.signer
-			.sign_p2mr_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, force_stateless)
-			.map_err(|_| PqChannelError::SignerError)?;
-		let (sig1, sig2) = if funding_tree.local_first {
-			(&local_sig, &stored.remote_funding_sig)
+
+		if self.mode == PqChannelMode::HashstoneTree {
+			let musig = stored
+				.musig2_funding_sigs
+				.as_ref()
+				.ok_or(PqChannelError::InvalidState("missing stored MuSig2 funding sigs"))?;
+			if use_emergency_pq {
+				let emergency_leaf = funding_tree
+					.emergency_leaf
+					.as_ref()
+					.ok_or(PqChannelError::InvalidState("missing emergency funding leaf"))?;
+				let (_, _, emerg_shrincs) =
+					Self::sighashes_for_leaf(&built.tx, &spent, emergency_leaf)?;
+				let local_shrincs = self
+					.signer
+					.sign_force_close_funding_shrincs(&emerg_shrincs, force_stateless)
+					.map_err(|_| PqChannelError::SignerError)?;
+				let (s1, s2) = if funding_tree.local_first {
+					(local_shrincs.as_slice(), musig.remote_emergency_shrincs_sig.as_slice())
+				} else {
+					(musig.remote_emergency_shrincs_sig.as_slice(), local_shrincs.as_slice())
+				};
+				built.tx.input[0].witness = build_witness_funding_musig2_triple(
+					emergency_leaf,
+					&musig.emergency_secp_sig,
+					&musig.emergency_p521_sig,
+					s1,
+					s2,
+				);
+			} else {
+				built.tx.input[0].witness = build_witness_funding_musig2_fast(
+					&funding_tree.pqc_leaf,
+					&musig.fast_secp_sig,
+					&musig.fast_p521_sig,
+				);
+			}
 		} else {
-			(&stored.remote_funding_sig, &local_sig)
-		};
-		built.tx.input[0].witness = build_witness_2of2(&funding_tree.pqc_leaf, sig1, sig2, &[])
-			.map_err(PqChannelError::InvalidSignature)?;
+			let remote_funding_sig = stored
+				.remote_funding_sig
+				.as_ref()
+				.ok_or(PqChannelError::InvalidState("missing remote funding sig"))?;
+			let (sh_secp, sh_p521, sh_shrincs) =
+				Self::sighashes_for_leaf(&built.tx, &spent, &funding_tree.pqc_leaf)?;
+			let local_sig = self
+				.signer
+				.sign_funding_p2mr_input(
+					PqFundingLeafKind::ForceClose,
+					&sh_secp,
+					&sh_p521,
+					&sh_shrincs,
+					force_stateless,
+				)
+				.map_err(|_| PqChannelError::SignerError)?;
+			let (sig1, sig2) = if funding_tree.local_first {
+				(&local_sig, remote_funding_sig)
+			} else {
+				(remote_funding_sig, &local_sig)
+			};
+			built.tx.input[0].witness = build_witness_2of2(&funding_tree.pqc_leaf, sig1, sig2, &[])
+				.map_err(PqChannelError::InvalidSignature)?;
+		}
 
 		let commit_txid = built.tx.compute_txid();
 		let to_local_spk = self.to_local_spk_for(true, rev_hash)?;
 		let mut p2a_anchor: Option<OutPoint> = None;
 		let mut to_local_claim_tx: Option<Transaction> = None;
 		let mut htlc_txs: Vec<Transaction> = Vec::new();
+		let mut htlc_slot: u8 = 0;
 
 		for (vout, out) in built.outputs.iter().enumerate() {
 			match &out.kind {
@@ -2304,24 +3861,42 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 							destination_spk.clone(),
 						);
 						let c_spent = [built.tx.output[vout].clone()];
+						let leaf = if use_emergency_pq && self.mode == PqChannelMode::HashstoneTree {
+							tree.delayed_emergency_leaf.as_ref().unwrap_or(&tree.delayed_leaf)
+						} else {
+							&tree.delayed_leaf
+						};
 						let (c_secp, c_p521, c_shrincs) =
-							Self::sighashes_for_leaf(&claim, &c_spent, &tree.delayed_leaf)?;
-						let c_sig = self
-							.signer
-							.sign_p2mr_input(
-								PqRole::DelayedPayment,
-								&c_secp,
-								&c_p521,
-								&c_shrincs,
-								force_stateless,
-							)
-							.map_err(|_| PqChannelError::SignerError)?;
-						claim.input[0].witness =
-							build_witness_1of1(&tree.delayed_leaf, &c_sig, &[]);
+							Self::sighashes_for_leaf(&claim, &c_spent, leaf)?;
+						let c_sig = if use_emergency_pq && self.mode == PqChannelMode::HashstoneTree
+						{
+							self.signer
+								.sign_p2mr_emergency_input(
+									PqRole::DelayedPayment,
+									&c_secp,
+									&c_p521,
+									&c_shrincs,
+									force_stateless,
+								)
+								.map_err(|_| PqChannelError::SignerError)?
+						} else {
+							self.signer
+								.sign_p2mr_input(
+									PqRole::DelayedPayment,
+									&c_secp,
+									&c_p521,
+									&c_shrincs,
+									force_stateless,
+								)
+								.map_err(|_| PqChannelError::SignerError)?
+						};
+						claim.input[0].witness = build_witness_1of1(leaf, &c_sig, &[]);
 						to_local_claim_tx = Some(claim);
 					}
 				},
 				PqCommitmentOutputKind::Htlc { htlc, tree } => {
+					let slot = htlc_slot;
+					htlc_slot = htlc_slot.saturating_add(1);
 					let h_id = stored
 						.snapshot
 						.htlcs
@@ -2334,7 +3909,14 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 						})
 						.map(|h| h.id);
 					if let Some(h_id) = h_id {
-						if let Some(remote_htlc_sig) = stored.remote_htlc_sigs.get(&h_id) {
+						let use_emerg_htlc =
+							use_emergency_pq && self.mode == PqChannelMode::HashstoneTree;
+						let remote_htlc_sig = if use_emerg_htlc {
+							stored.remote_emergency_htlc_sigs.get(&h_id)
+						} else {
+							stored.remote_htlc_sigs.get(&h_id)
+						};
+						if let Some(remote_htlc_sig) = remote_htlc_sig {
 							let preimage = if htlc.offered {
 								None
 							} else {
@@ -2349,15 +3931,27 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 								htlc,
 								to_local_spk.clone(),
 							);
-							let leaf =
-								if htlc.offered { &tree.timeout_leaf } else { &tree.success_leaf };
+							let leaf = if use_emerg_htlc {
+								if htlc.offered {
+									tree.emergency_timeout_leaf.as_ref().unwrap_or(&tree.timeout_leaf)
+								} else {
+									tree.emergency_success_leaf.as_ref().unwrap_or(&tree.success_leaf)
+								}
+							} else if htlc.offered {
+								&tree.timeout_leaf
+							} else {
+								&tree.success_leaf
+							};
 							let h_spent = [built.tx.output[vout].clone()];
 							let (h_secp, h_p521, h_shrincs) =
 								Self::sighashes_for_leaf(&htx, &h_spent, leaf)?;
 							let local_htlc_sig = self
 								.signer
-								.sign_p2mr_input(
-									PqRole::Htlc,
+								.sign_per_commitment_htlc_input(
+									stored.commitment_number,
+									true,
+									slot,
+									use_emerg_htlc,
 									&h_secp,
 									&h_p521,
 									&h_shrincs,
@@ -2368,7 +3962,6 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 								Some(p) => vec![&p.0[..]],
 								None => Vec::new(),
 							};
-							// In offered timeout and received success, holder is key 1, remote is key 2.
 							htx.input[0].witness =
 								build_witness_2of2(leaf, &local_htlc_sig, remote_htlc_sig, &extra)
 									.map_err(PqChannelError::InvalidSignature)?;
@@ -2392,15 +3985,29 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 	}
 
 	/// On-chain monitor handler for an observed counterparty commitment transaction spending
-	/// our funding outpoint.
-	///
-	/// Automatically detects revoked breaches via decoded commitment number and builds signed
-	/// hash-revocation justice penalty transactions for `to_local` and every HTLC output, or
-	/// builds immediate `to_remote` + direct HTLC claims for an honest counterparty close.
+	/// our funding outpoint (delegates to [`Self::handle_counterparty_commitment_with_emergency`]
+	/// with `use_emergency_pq = false`).
 	pub fn handle_counterparty_commitment(
 		&self, observed_tx: &Transaction, destination_spk: ScriptBuf,
 		preimages: &HashMap<PaymentHash, PaymentPreimage>, claim_fee_sat: u64,
 		force_stateless: bool,
+	) -> Result<CounterpartyCloseOutcome, PqChannelError> {
+		self.handle_counterparty_commitment_with_emergency(
+			observed_tx,
+			destination_spk,
+			preimages,
+			claim_fee_sat,
+			force_stateless,
+			false,
+		)
+	}
+
+	/// On-chain monitor handler supporting triple-bagged quantum-emergency sweeps on
+	/// [`PqChannelMode::HashstoneTree`] when `use_emergency_pq = true`.
+	pub fn handle_counterparty_commitment_with_emergency(
+		&self, observed_tx: &Transaction, destination_spk: ScriptBuf,
+		preimages: &HashMap<PaymentHash, PaymentPreimage>, claim_fee_sat: u64,
+		force_stateless: bool, use_emergency_pq: bool,
 	) -> Result<CounterpartyCloseOutcome, PqChannelError> {
 		let funding_outpoint =
 			self.funding_outpoint.ok_or(PqChannelError::InvalidState("funding outpoint unset"))?;
@@ -2410,12 +4017,23 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 		}
 		let commit_num = self.decode_commitment_number(observed_tx)?;
 		let commit_txid = observed_tx.compute_txid();
+		let use_emerg = use_emergency_pq && self.mode == PqChannelMode::HashstoneTree;
+		let our_remote_htlc_pk = self
+			.signer
+			.per_commitment_htlc_shrincs_pubkey(commit_num, false)
+			.map_err(|_| PqChannelError::SignerError)?;
 
 		// Check whether this commitment number was revoked (BREACH!).
 		if let Some(revoked) = self.revoked_remote_commitments.get(&commit_num) {
 			let rev_hash = revocation_hash_from_secret(&revoked.per_commitment_secret);
-			let rebuilt =
-				self.build_commitment_for(false, commit_num, &revoked.snapshot, rev_hash)?;
+			let rebuilt = self.build_commitment_for(
+				false,
+				commit_num,
+				&revoked.snapshot,
+				rev_hash,
+				&revoked.remote_htlc_shrincs_pubkey,
+				&our_remote_htlc_pk,
+			)?;
 			let mut penalty_txs = Vec::new();
 			let mut p2a_anchor = None;
 
@@ -2437,20 +4055,36 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 									destination_spk.clone(),
 								);
 								let spent = [tx_out.clone()];
+								let leaf = if use_emerg {
+									tree.revoke_emergency_leaf.as_ref().unwrap_or(&tree.revoke_leaf)
+								} else {
+									&tree.revoke_leaf
+								};
 								let (sh_secp, sh_p521, sh_shrincs) =
-									Self::sighashes_for_leaf(&penalty, &spent, &tree.revoke_leaf)?;
-								let sig = self
-									.signer
-									.sign_p2mr_input(
-										PqRole::Revocation,
-										&sh_secp,
-										&sh_p521,
-										&sh_shrincs,
-										force_stateless,
-									)
-									.map_err(|_| PqChannelError::SignerError)?;
+									Self::sighashes_for_leaf(&penalty, &spent, leaf)?;
+								let sig = if use_emerg {
+									self.signer
+										.sign_p2mr_emergency_input(
+											PqRole::Revocation,
+											&sh_secp,
+											&sh_p521,
+											&sh_shrincs,
+											force_stateless,
+										)
+										.map_err(|_| PqChannelError::SignerError)?
+								} else {
+									self.signer
+										.sign_p2mr_input(
+											PqRole::Revocation,
+											&sh_secp,
+											&sh_p521,
+											&sh_shrincs,
+											force_stateless,
+										)
+										.map_err(|_| PqChannelError::SignerError)?
+								};
 								penalty.input[0].witness = build_witness_1of1(
-									&tree.revoke_leaf,
+									leaf,
 									&sig,
 									&[&revoked.per_commitment_secret[..]],
 								);
@@ -2471,20 +4105,36 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 									destination_spk.clone(),
 								);
 								let spent = [tx_out.clone()];
+								let leaf = if use_emerg {
+									tree.emergency_revoke_leaf.as_ref().unwrap_or(&tree.revoke_leaf)
+								} else {
+									&tree.revoke_leaf
+								};
 								let (sh_secp, sh_p521, sh_shrincs) =
-									Self::sighashes_for_leaf(&penalty, &spent, &tree.revoke_leaf)?;
-								let sig = self
-									.signer
-									.sign_p2mr_input(
-										PqRole::Revocation,
-										&sh_secp,
-										&sh_p521,
-										&sh_shrincs,
-										force_stateless,
-									)
-									.map_err(|_| PqChannelError::SignerError)?;
+									Self::sighashes_for_leaf(&penalty, &spent, leaf)?;
+								let sig = if use_emerg {
+									self.signer
+										.sign_p2mr_emergency_input(
+											PqRole::Revocation,
+											&sh_secp,
+											&sh_p521,
+											&sh_shrincs,
+											force_stateless,
+										)
+										.map_err(|_| PqChannelError::SignerError)?
+								} else {
+									self.signer
+										.sign_p2mr_input(
+											PqRole::Revocation,
+											&sh_secp,
+											&sh_p521,
+											&sh_shrincs,
+											force_stateless,
+										)
+										.map_err(|_| PqChannelError::SignerError)?
+								};
 								penalty.input[0].witness = build_witness_1of1(
-									&tree.revoke_leaf,
+									leaf,
 									&sig,
 									&[&revoked.per_commitment_secret[..]],
 								);
@@ -2512,10 +4162,23 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 			.remote_revocation_hashes
 			.get(&commit_num)
 			.ok_or(PqChannelError::UnknownCommitment)?;
-		let rebuilt = self.build_commitment_for(false, commit_num, snap, rev_hash)?;
+		let remote_htlc_pk = self
+			.remote_htlc_shrincs_pubkeys
+			.get(&commit_num)
+			.copied()
+			.unwrap_or_else(|| self.remote_pubkeys.as_ref().unwrap().htlc_shrincs);
+		let rebuilt = self.build_commitment_for(
+			false,
+			commit_num,
+			snap,
+			rev_hash,
+			&remote_htlc_pk,
+			&our_remote_htlc_pk,
+		)?;
 		let mut to_remote_tx = None;
 		let mut htlc_claim_txs = Vec::new();
 		let mut p2a_anchor = None;
+		let mut htlc_slot: u8 = 0;
 
 		for (vout, out) in rebuilt.outputs.iter().enumerate() {
 			match &out.kind {
@@ -2535,32 +4198,51 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 								destination_spk.clone(),
 							);
 							let spent = [tx_out.clone()];
+							let leaf = if use_emerg {
+								tree.emergency_leaf.as_ref().unwrap_or(&tree.pqc_leaf)
+							} else {
+								&tree.pqc_leaf
+							};
 							let (sh_secp, sh_p521, sh_shrincs) =
-								Self::sighashes_for_leaf(&claim, &spent, &tree.pqc_leaf)?;
-							let sig = self
-								.signer
-								.sign_p2mr_input(
-									PqRole::Payment,
-									&sh_secp,
-									&sh_p521,
-									&sh_shrincs,
-									force_stateless,
-								)
-								.map_err(|_| PqChannelError::SignerError)?;
-							claim.input[0].witness = build_witness_1of1(&tree.pqc_leaf, &sig, &[]);
+								Self::sighashes_for_leaf(&claim, &spent, leaf)?;
+							let sig = if use_emerg {
+								self.signer
+									.sign_p2mr_emergency_input(
+										PqRole::Payment,
+										&sh_secp,
+										&sh_p521,
+										&sh_shrincs,
+										force_stateless,
+									)
+									.map_err(|_| PqChannelError::SignerError)?
+							} else {
+								self.signer
+									.sign_p2mr_input(
+										PqRole::Payment,
+										&sh_secp,
+										&sh_p521,
+										&sh_shrincs,
+										force_stateless,
+									)
+									.map_err(|_| PqChannelError::SignerError)?
+							};
+							claim.input[0].witness = build_witness_1of1(leaf, &sig, &[]);
 							to_remote_tx = Some(claim);
 						}
 					}
 				},
 				PqCommitmentOutputKind::Htlc { htlc, tree } => {
+					let slot = htlc_slot;
+					htlc_slot = htlc_slot.saturating_add(1);
 					let Some(tx_out) = observed_tx.output.get(vout) else { continue };
 					if tx_out.script_pubkey != tree.tree.script_pubkey
 						|| out.amount_sat <= claim_fee_sat + self.local_dust_limit_sat
 					{
 						continue;
 					}
+					// Odd leaf `2 * slot + 1` is dedicated to direct 1-of-1 HTLC claims on peer commit.
+					let direct_leaf_idx = slot.saturating_mul(2).saturating_add(1);
 					if htlc.offered {
-						// Counterparty offered this HTLC; we claim directly via success leaf with preimage.
 						let Some(preimage) = preimages.get(&htlc.payment_hash) else { continue };
 						let mut claim = build_p2mr_claim_transaction(
 							OutPoint { txid: commit_txid, vout: vout as u32 },
@@ -2570,12 +4252,20 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 							destination_spk.clone(),
 						);
 						let spent = [tx_out.clone()];
+						let leaf = if use_emerg {
+							tree.emergency_success_leaf.as_ref().unwrap_or(&tree.success_leaf)
+						} else {
+							&tree.success_leaf
+						};
 						let (sh_secp, sh_p521, sh_shrincs) =
-							Self::sighashes_for_leaf(&claim, &spent, &tree.success_leaf)?;
+							Self::sighashes_for_leaf(&claim, &spent, leaf)?;
 						let sig = self
 							.signer
-							.sign_p2mr_input(
-								PqRole::Htlc,
+							.sign_per_commitment_htlc_input(
+								commit_num,
+								false,
+								direct_leaf_idx,
+								use_emerg,
 								&sh_secp,
 								&sh_p521,
 								&sh_shrincs,
@@ -2583,10 +4273,9 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 							)
 							.map_err(|_| PqChannelError::SignerError)?;
 						claim.input[0].witness =
-							build_witness_1of1(&tree.success_leaf, &sig, &[&preimage.0[..]]);
+							build_witness_1of1(leaf, &sig, &[&preimage.0[..]]);
 						htlc_claim_txs.push(claim);
 					} else {
-						// Counterparty received this HTLC from us; we reclaim directly via timeout leaf after CLTV.
 						let mut claim = build_p2mr_claim_transaction(
 							OutPoint { txid: commit_txid, vout: vout as u32 },
 							Sequence::ENABLE_RBF_NO_LOCKTIME,
@@ -2595,19 +4284,27 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 							destination_spk.clone(),
 						);
 						let spent = [tx_out.clone()];
+						let leaf = if use_emerg {
+							tree.emergency_timeout_leaf.as_ref().unwrap_or(&tree.timeout_leaf)
+						} else {
+							&tree.timeout_leaf
+						};
 						let (sh_secp, sh_p521, sh_shrincs) =
-							Self::sighashes_for_leaf(&claim, &spent, &tree.timeout_leaf)?;
+							Self::sighashes_for_leaf(&claim, &spent, leaf)?;
 						let sig = self
 							.signer
-							.sign_p2mr_input(
-								PqRole::Htlc,
+							.sign_per_commitment_htlc_input(
+								commit_num,
+								false,
+								direct_leaf_idx,
+								use_emerg,
 								&sh_secp,
 								&sh_p521,
 								&sh_shrincs,
 								force_stateless,
 							)
 							.map_err(|_| PqChannelError::SignerError)?;
-						claim.input[0].witness = build_witness_1of1(&tree.timeout_leaf, &sig, &[]);
+						claim.input[0].witness = build_witness_1of1(leaf, &sig, &[]);
 						htlc_claim_txs.push(claim);
 					}
 				},
@@ -2642,6 +4339,9 @@ pub trait PqChannelSignerFactory: Send + Sync {
 /// Configuration for [`PqChannelManager`].
 #[derive(Clone, Debug)]
 pub struct PqChannelManagerConfig {
+	/// Local node public key used for deterministic lesser-node-id initial turn tiebreaking.
+	/// When `None`, falls back to canonical `funding_secp` lexicographic ordering.
+	pub our_node_id: Option<PublicKey>,
 	/// Default channel crypto policy used for outbound opens when no override is provided.
 	pub default_policy: ChannelCryptoPolicy,
 	/// Local dust limit advertised in `pq_open_channel` / `pq_accept_channel`.
@@ -2664,6 +4364,7 @@ pub struct PqChannelManagerConfig {
 impl Default for PqChannelManagerConfig {
 	fn default() -> Self {
 		Self {
+			our_node_id: None,
 			default_policy: ChannelCryptoPolicy::HashstonePreferred {
 				preferred: ChannelCryptoType::P2mrHashstoneTree,
 				allow_fallback_tiers: true,
@@ -2829,17 +4530,40 @@ pub enum PqChannelEvent {
 	},
 }
 
+#[derive(Clone, Debug)]
+enum QueuedPqUpdate {
+	AddHtlc {
+		expected_htlc_id: u64,
+		amount_msat: u64,
+		payment_hash: PaymentHash,
+		cltv_expiry: u32,
+		pq_onion_bytes: Vec<u8>,
+	},
+	FulfillHtlc {
+		htlc_id: u64,
+		payment_preimage: PaymentPreimage,
+	},
+	FailHtlc {
+		htlc_id: u64,
+		reason: Vec<u8>,
+	},
+}
+
 struct ManagedPqChannel<S: PqChannelSigner> {
 	counterparty_node_id: PublicKey,
 	state: PqChannelState<S>,
 	local_ready_sent: bool,
 	remote_ready_received: bool,
 	awaiting_counter_commit: bool,
+	queued_updates: Vec<QueuedPqUpdate>,
+	next_queued_local_htlc_id: u64,
+	turn_requested_sent: bool,
 	local_closing_spk: Option<ScriptBuf>,
 	remote_closing_spk: Option<ScriptBuf>,
 	closing_fee_sat: Option<u64>,
 	closing_emergency: bool,
 	local_closing_sig: Option<PqSignature>,
+	local_closing_sent: bool,
 	pending_remote_closing_sig: Option<PqClosingSignedMsg>,
 	pending_remote_splice_locked: Option<PqSpliceLockedMsg>,
 }
@@ -2951,7 +4675,7 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 		push_msat: u64, policy_override: Option<ChannelCryptoPolicy>,
 	) -> Result<ChannelTypeFeatures, PqChannelError> {
 		let our_init = self.advertised_init_features();
-		let (their_init, policy, dust, delay, max_htlcs) = {
+		let (their_init, policy, dust, delay, max_htlcs, our_node_id) = {
 			let inner = self.inner.lock().unwrap();
 			if inner.channels.contains_key(&channel_id) {
 				return Err(PqChannelError::InvalidState("duplicate channel_id"));
@@ -2968,6 +4692,7 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 				inner.config.dust_limit_satoshis,
 				inner.config.to_self_delay,
 				inner.config.max_accepted_htlcs,
+				inner.config.our_node_id,
 			)
 		};
 
@@ -2982,7 +4707,7 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 			.ok_or(PqChannelError::InvalidChannelType)?;
 
 		let signer = self.signer_factory.create_signer(counterparty_node_id, channel_id, mode)?;
-		let (state, open_msg) = PqChannelState::new_outbound(
+		let (mut state, open_msg) = PqChannelState::new_outbound(
 			channel_id,
 			policy,
 			&our_init,
@@ -2994,6 +4719,9 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 			max_htlcs.min(mode.max_accepted_htlcs()),
 			signer,
 		)?;
+		if let Some(our_id) = our_node_id {
+			state.set_initial_turn_holder(our_id.serialize() < counterparty_node_id.serialize());
+		}
 
 		let mut inner = self.inner.lock().unwrap();
 		if inner.channels.contains_key(&channel_id) {
@@ -3007,11 +4735,15 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 				local_ready_sent: false,
 				remote_ready_received: false,
 				awaiting_counter_commit: false,
+				queued_updates: Vec::new(),
+				next_queued_local_htlc_id: 0,
+				turn_requested_sent: false,
 				local_closing_spk: None,
 				remote_closing_spk: None,
 				closing_fee_sat: None,
 				closing_emergency: false,
 				local_closing_sig: None,
+				local_closing_sent: false,
 				pending_remote_closing_sig: None,
 				pending_remote_splice_locked: None,
 			},
@@ -3023,7 +4755,7 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 	/// Manually accepts a pending inbound PQ channel request emitted when `auto_accept_inbound` is
 	/// false, queueing `pq_accept_channel` (`33003`).
 	pub fn accept_inbound_channel(&self, channel_id: ChannelId) -> Result<(), PqChannelError> {
-		let (counterparty_node_id, open_msg, dust, delay, max_htlcs) = {
+		let (counterparty_node_id, open_msg, dust, delay, max_htlcs, our_node_id) = {
 			let mut inner = self.inner.lock().unwrap();
 			let (peer, msg) = inner
 				.pending_inbound_opens
@@ -3035,18 +4767,22 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 				inner.config.dust_limit_satoshis,
 				inner.config.to_self_delay,
 				inner.config.max_accepted_htlcs,
+				inner.config.our_node_id,
 			)
 		};
 		let mode = PqChannelMode::from_crypto_type(open_msg.channel_type.channel_crypto_type())
 			.ok_or(PqChannelError::InvalidChannelType)?;
 		let signer = self.signer_factory.create_signer(counterparty_node_id, channel_id, mode)?;
-		let (state, accept_msg) = PqChannelState::accept_inbound(
+		let (mut state, accept_msg) = PqChannelState::accept_inbound(
 			&open_msg,
 			dust,
 			delay,
 			max_htlcs.min(mode.max_accepted_htlcs()),
 			signer,
 		)?;
+		if let Some(our_id) = our_node_id {
+			state.set_initial_turn_holder(our_id.serialize() < counterparty_node_id.serialize());
+		}
 		let mut inner = self.inner.lock().unwrap();
 		inner.channels.insert(
 			channel_id,
@@ -3056,11 +4792,15 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 				local_ready_sent: false,
 				remote_ready_received: false,
 				awaiting_counter_commit: false,
+				queued_updates: Vec::new(),
+				next_queued_local_htlc_id: 1,
+				turn_requested_sent: false,
 				local_closing_spk: None,
 				remote_closing_spk: None,
 				closing_fee_sat: None,
 				closing_emergency: false,
 				local_closing_sig: None,
+				local_closing_sent: false,
 				pending_remote_closing_sig: None,
 				pending_remote_splice_locked: None,
 			},
@@ -3098,14 +4838,7 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 			if entry.local_ready_sent {
 				return Ok(());
 			}
-			let ready_msg = if entry.state.phase == PqChannelPhase::Normal {
-				PqChannelReadyMsg {
-					channel_id,
-					next_revocation_hash: entry.state.signer.revocation_hash(1),
-				}
-			} else {
-				entry.state.build_channel_ready()?
-			};
+			let ready_msg = entry.state.build_channel_ready()?;
 			entry.local_ready_sent = true;
 			let emit = if entry.remote_ready_received && entry.state.phase == PqChannelPhase::Normal
 			{
@@ -3127,86 +4860,192 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 		Ok(())
 	}
 
-	/// Offers an outbound HTLC (optionally carrying a serialized `PqOnionPacket`) and immediately
-	/// signs and queues `pq_update_add_htlc` (`33023`) + `pq_commitment_signed` (`33011`).
+	fn flush_queued_updates_if_holding_turn(
+		entry: &mut ManagedPqChannel<F::Signer>, out_msgs: &mut Vec<(PublicKey, PqWireMessage)>,
+	) -> Result<(), PqChannelError> {
+		if entry.queued_updates.is_empty() {
+			// If peer asked for the turn while we were busy, yield now that we are HoldIdle.
+			if entry.state.turn_state == PqTurnState::HoldIdle && entry.state.peer_requested_turn {
+				let y = entry.state.yield_turn()?;
+				out_msgs.push((entry.counterparty_node_id, PqWireMessage::Yield(y)));
+			}
+			return Ok(());
+		}
+		if entry.state.turn_state == PqTurnState::HoldIdle {
+			let peer = entry.counterparty_node_id;
+			let cid = entry.state.channel_id;
+			let updates = core::mem::take(&mut entry.queued_updates);
+			for upd in updates {
+				match upd {
+					QueuedPqUpdate::AddHtlc {
+						expected_htlc_id,
+						amount_msat,
+						payment_hash,
+						cltv_expiry,
+						pq_onion_bytes,
+					} => {
+						let offered_by_opener = entry.state.is_opener;
+						let assigned = entry.state.add_htlc(
+							offered_by_opener,
+							amount_msat,
+							payment_hash,
+							cltv_expiry,
+						)?;
+						debug_assert_eq!(assigned, expected_htlc_id);
+						out_msgs.push((
+							peer,
+							PqWireMessage::UpdateAddHtlc(PqUpdateAddHtlcMsg {
+								channel_id: cid,
+								htlc_id: assigned,
+								amount_msat,
+								payment_hash,
+								cltv_expiry,
+								pq_onion_bytes,
+							}),
+						));
+					},
+					QueuedPqUpdate::FulfillHtlc { htlc_id, payment_preimage } => {
+						entry.state.fulfill_htlc(htlc_id, &payment_preimage)?;
+						out_msgs.push((
+							peer,
+							PqWireMessage::UpdateFulfillHtlc(PqUpdateFulfillHtlcMsg {
+								channel_id: cid,
+								htlc_id,
+								payment_preimage,
+							}),
+						));
+					},
+					QueuedPqUpdate::FailHtlc { htlc_id, reason } => {
+						entry.state.fail_htlc(htlc_id)?;
+						out_msgs.push((
+							peer,
+							PqWireMessage::UpdateFailHtlc(PqUpdateFailHtlcMsg {
+								channel_id: cid,
+								htlc_id,
+								reason,
+							}),
+						));
+					},
+				}
+			}
+			let cs_msg = entry.state.sign_next_remote_commitment()?;
+			entry.awaiting_counter_commit = true;
+			entry.turn_requested_sent = false;
+			out_msgs.push((peer, PqWireMessage::CommitmentSigned(cs_msg)));
+		} else if entry.state.turn_state == PqTurnState::WaitIdle && !entry.turn_requested_sent {
+			let noop = entry.state.request_turn()?;
+			entry.turn_requested_sent = true;
+			out_msgs.push((entry.counterparty_node_id, PqWireMessage::UpdateNoop(noop)));
+		}
+		Ok(())
+	}
+
+	/// Offers an outbound HTLC (optionally carrying a serialized `PqOnionPacket`).
+	///
+	/// Under turn-based simplified commitments, if we hold the turn baton (`HoldIdle`),
+	/// immediately queues `pq_update_add_htlc` + `pq_commitment_signed`; otherwise queues the
+	/// update and requests the baton via `pq_update_noop` (`33031`).
 	pub fn send_htlc(
 		&self, channel_id: ChannelId, amount_msat: u64, payment_hash: PaymentHash,
 		cltv_expiry: u32, pq_onion_bytes: Vec<u8>,
 	) -> Result<u64, PqChannelError> {
 		let mut inner = self.inner.lock().unwrap();
-		let (peer, htlc_id, add_msg, cs_msg) = {
+		let mut out_msgs = Vec::new();
+		let htlc_id = {
 			let entry = inner
 				.channels
 				.get_mut(&channel_id)
 				.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
-			let offered_by_opener = entry.state.is_opener;
-			let htlc_id =
-				entry.state.add_htlc(offered_by_opener, amount_msat, payment_hash, cltv_expiry)?;
-			let cs_msg = entry.state.sign_next_remote_commitment()?;
-			entry.awaiting_counter_commit = true;
-			let add_msg = PqUpdateAddHtlcMsg {
-				channel_id,
-				htlc_id,
+			if entry.state.phase != PqChannelPhase::Normal {
+				return Err(PqChannelError::InvalidState("channel not in Normal phase"));
+			}
+			let assigned_id = entry.next_queued_local_htlc_id;
+			entry.next_queued_local_htlc_id += 2;
+			entry.queued_updates.push(QueuedPqUpdate::AddHtlc {
+				expected_htlc_id: assigned_id,
 				amount_msat,
 				payment_hash,
 				cltv_expiry,
 				pq_onion_bytes,
-			};
-			(entry.counterparty_node_id, htlc_id, add_msg, cs_msg)
+			});
+			Self::flush_queued_updates_if_holding_turn(entry, &mut out_msgs)?;
+			assigned_id
 		};
-		inner.pending_messages.push((peer, PqWireMessage::UpdateAddHtlc(add_msg)));
-		inner.pending_messages.push((peer, PqWireMessage::CommitmentSigned(cs_msg)));
+		inner.pending_messages.extend(out_msgs);
 		Ok(htlc_id)
 	}
 
-	/// Settles an inbound HTLC with its SHA-256 `payment_preimage` and queues
-	/// `pq_update_fulfill_htlc` (`33025`) + `pq_commitment_signed` (`33011`).
+	/// Settles an inbound HTLC with its SHA-256 `payment_preimage` (requesting the turn baton
+	/// via `pq_update_noop` automatically if the peer currently holds the turn).
 	pub fn fulfill_htlc(
 		&self, channel_id: ChannelId, htlc_id: u64, payment_preimage: PaymentPreimage,
 	) -> Result<(), PqChannelError> {
 		let mut inner = self.inner.lock().unwrap();
-		let (peer, fulfill_msg, cs_msg) = {
+		let mut out_msgs = Vec::new();
+		{
 			let entry = inner
 				.channels
 				.get_mut(&channel_id)
 				.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
-			entry.state.fulfill_htlc(htlc_id, &payment_preimage)?;
-			let cs_msg = entry.state.sign_next_remote_commitment()?;
-			entry.awaiting_counter_commit = true;
-			let fulfill_msg =
-				PqUpdateFulfillHtlcMsg { channel_id, htlc_id, payment_preimage };
-			(entry.counterparty_node_id, fulfill_msg, cs_msg)
-		};
-		inner.pending_messages.push((peer, PqWireMessage::UpdateFulfillHtlc(fulfill_msg)));
-		inner.pending_messages.push((peer, PqWireMessage::CommitmentSigned(cs_msg)));
+			if entry.state.phase != PqChannelPhase::Normal {
+				return Err(PqChannelError::InvalidState("channel not in Normal phase"));
+			}
+			entry
+				.queued_updates
+				.push(QueuedPqUpdate::FulfillHtlc { htlc_id, payment_preimage });
+			Self::flush_queued_updates_if_holding_turn(entry, &mut out_msgs)?;
+		}
+		inner.pending_messages.extend(out_msgs);
 		Ok(())
 	}
 
-	/// Fails an inbound HTLC and queues `pq_update_fail_htlc` (`33027`) +
-	/// `pq_commitment_signed` (`33011`).
+	/// Fails an inbound HTLC (requesting the turn baton via `pq_update_noop` automatically if
+	/// the peer currently holds the turn).
 	pub fn fail_htlc(
 		&self, channel_id: ChannelId, htlc_id: u64, reason: Vec<u8>,
 	) -> Result<(), PqChannelError> {
 		let mut inner = self.inner.lock().unwrap();
-		let (peer, fail_msg, cs_msg) = {
+		let mut out_msgs = Vec::new();
+		{
 			let entry = inner
 				.channels
 				.get_mut(&channel_id)
 				.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
-			entry.state.fail_htlc(htlc_id)?;
-			let cs_msg = entry.state.sign_next_remote_commitment()?;
-			entry.awaiting_counter_commit = true;
-			let fail_msg = PqUpdateFailHtlcMsg { channel_id, htlc_id, reason };
-			(entry.counterparty_node_id, fail_msg, cs_msg)
-		};
-		inner.pending_messages.push((peer, PqWireMessage::UpdateFailHtlc(fail_msg)));
-		inner.pending_messages.push((peer, PqWireMessage::CommitmentSigned(cs_msg)));
+			if entry.state.phase != PqChannelPhase::Normal {
+				return Err(PqChannelError::InvalidState("channel not in Normal phase"));
+			}
+			entry.queued_updates.push(QueuedPqUpdate::FailHtlc { htlc_id, reason });
+			Self::flush_queued_updates_if_holding_turn(entry, &mut out_msgs)?;
+		}
+		inner.pending_messages.extend(out_msgs);
 		Ok(())
 	}
 
+	/// Builds a unilateral holder force-close bundle for `channel_id`, selecting either the fast
+	/// leaf (`use_emergency_pq = false`) or the triple-bagged PQ emergency leaf
+	/// (`use_emergency_pq = true`, always pre-signed on `HashstoneTree`).
+	pub fn force_close_channel(
+		&self, channel_id: ChannelId, destination_spk: ScriptBuf,
+		preimages: &HashMap<PaymentHash, PaymentPreimage>, claim_fee_sat: u64,
+		force_stateless: bool, use_emergency_pq: bool,
+	) -> Result<HolderForceCloseBundle, PqChannelError> {
+		let mut inner = self.inner.lock().unwrap();
+		let entry = inner
+			.channels
+			.get_mut(&channel_id)
+			.ok_or(PqChannelError::InvalidState("unknown channel_id"))?;
+		entry.state.build_holder_force_close_with_emergency(
+			destination_spk,
+			preimages,
+			claim_fee_sat,
+			force_stateless,
+			use_emergency_pq,
+		)
+	}
+
 	/// Initiates cooperative closure of `channel_id` to `local_scriptpubkey`, optionally selecting
-	/// the SHRINCS quantum-emergency leaf (`use_emergency_shrincs = true`) on `HashstoneTree`
-	/// channels, and queues `pq_shutdown` (`33029`).
+	/// the triple-bagged PQ quantum-emergency leaf (`use_emergency_shrincs = true`) on
+	/// `HashstoneTree` channels, and queues `pq_shutdown` (`33029`).
 	pub fn close_channel(
 		&self, channel_id: ChannelId, local_scriptpubkey: ScriptBuf, fee_satoshis: u64,
 		use_emergency_shrincs: bool,
@@ -3225,6 +5064,7 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 			if use_emergency_shrincs && entry.state.mode != PqChannelMode::HashstoneTree {
 				return Err(PqChannelError::InvalidChannelType);
 			}
+			let closing_nonces = entry.state.prepare_closing_nonces()?;
 			entry.local_closing_spk = Some(local_scriptpubkey.clone());
 			entry.closing_fee_sat = Some(fee_satoshis);
 			entry.closing_emergency = use_emergency_shrincs;
@@ -3234,6 +5074,7 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 				scriptpubkey: local_scriptpubkey,
 				fee_satoshis,
 				use_emergency_shrincs,
+				closing_nonces,
 			};
 			let (sig_msg, ev) = Self::maybe_advance_cooperative_close(entry)?;
 			(entry.counterparty_node_id, shutdown_msg, sig_msg, ev)
@@ -3326,7 +5167,7 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 		};
 
 		let mut outgoing_sig = None;
-		if entry.local_closing_sig.is_none() {
+		if !entry.local_closing_sent {
 			let sig = if entry.closing_emergency {
 				entry.state.sign_emergency_closing_tx(
 					fee,
@@ -3337,20 +5178,24 @@ impl<F: PqChannelSignerFactory> PqChannelManager<F> {
 			} else {
 				entry.state.sign_closing_tx(fee, opener_spk.clone(), accepter_spk.clone())?
 			};
-			let parsed = PqSignature::from_wire_bytes(entry.state.mode, &sig.signature, false)
-				.map_err(PqChannelError::InvalidSignature)?;
-			entry.local_closing_sig = Some(parsed);
+			if entry.state.mode != PqChannelMode::HashstoneTree {
+				let parsed = PqSignature::from_wire_bytes(entry.state.mode, &sig.signature, false)
+					.map_err(PqChannelError::InvalidSignature)?;
+				entry.local_closing_sig = Some(parsed);
+			}
+			entry.local_closing_sent = true;
 			outgoing_sig = Some(sig);
 		}
 
 		let mut ready_event = None;
 		if let Some(remote_sig) = entry.pending_remote_closing_sig.take() {
 			let local_sig = entry.local_closing_sig.as_ref();
-			let tx = entry.state.finalize_closing_tx_with_local_sig(
+			let tx = entry.state.finalize_closing_tx_with_options(
 				opener_spk,
 				accepter_spk,
 				&remote_sig,
 				local_sig,
+				entry.closing_emergency,
 			)?;
 			ready_event = Some(PqChannelEvent::ClosingTxReadyToBroadcast {
 				counterparty_node_id: entry.counterparty_node_id,
@@ -3385,7 +5230,7 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 
 		match msg {
 			PqWireMessage::OpenChannel(open) => {
-				let (auto_accept, min_funding, dust, delay, max_htlcs) = {
+				let (auto_accept, min_funding, dust, delay, max_htlcs, our_node_id) = {
 					let inner = self.inner.lock().unwrap();
 					if inner.channels.contains_key(&open.channel_id)
 						|| inner.pending_inbound_opens.contains_key(&open.channel_id)
@@ -3398,6 +5243,7 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 						inner.config.dust_limit_satoshis,
 						inner.config.to_self_delay,
 						inner.config.max_accepted_htlcs,
+						inner.config.our_node_id,
 					)
 				};
 				if open.funding_satoshis < min_funding {
@@ -3421,7 +5267,7 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 					.signer_factory
 					.create_signer(sender_node_id, open.channel_id, mode)
 					.map_err(map_err)?;
-				let (state, accept_msg) = PqChannelState::accept_inbound(
+				let (mut state, accept_msg) = PqChannelState::accept_inbound(
 					&open,
 					dust,
 					delay,
@@ -3429,6 +5275,9 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 					signer,
 				)
 				.map_err(map_err)?;
+				if let Some(our_id) = our_node_id {
+					state.set_initial_turn_holder(our_id.serialize() < sender_node_id.serialize());
+				}
 				let mut inner = self.inner.lock().unwrap();
 				inner.channels.insert(
 					open.channel_id,
@@ -3438,11 +5287,15 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 						local_ready_sent: false,
 						remote_ready_received: false,
 						awaiting_counter_commit: false,
+						queued_updates: Vec::new(),
+						next_queued_local_htlc_id: 1,
+						turn_requested_sent: false,
 						local_closing_spk: None,
 						remote_closing_spk: None,
 						closing_fee_sat: None,
 						closing_emergency: false,
 						local_closing_sig: None,
+						local_closing_sent: false,
 						pending_remote_closing_sig: None,
 						pending_remote_splice_locked: None,
 					},
@@ -3604,7 +5457,8 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 			},
 			PqWireMessage::CommitmentSigned(cs) => {
 				let mut inner = self.inner.lock().unwrap();
-				let (raa, counter_cs) = {
+				let mut out_msgs = Vec::new();
+				{
 					let entry = inner
 						.channels
 						.get_mut(&cs.channel_id)
@@ -3613,29 +5467,36 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
 					}
 					let raa = entry.state.receive_commitment_signed(&cs).map_err(map_err)?;
-					let counter_cs = if entry.awaiting_counter_commit {
+					out_msgs.push((sender_node_id, PqWireMessage::RevokeAndAck(raa)));
+					if entry.awaiting_counter_commit {
 						entry.awaiting_counter_commit = false;
-						None
+						Self::flush_queued_updates_if_holding_turn(entry, &mut out_msgs)
+							.map_err(map_err)?;
 					} else {
-						Some(entry.state.sign_next_remote_commitment().map_err(map_err)?)
-					};
-					(raa, counter_cs)
-				};
-				inner.pending_messages.push((sender_node_id, PqWireMessage::RevokeAndAck(raa)));
-				if let Some(c) = counter_cs {
-					inner.pending_messages.push((sender_node_id, PqWireMessage::CommitmentSigned(c)));
+						let counter_cs =
+							entry.state.sign_next_remote_commitment().map_err(map_err)?;
+						out_msgs
+							.push((sender_node_id, PqWireMessage::CommitmentSigned(counter_cs)));
+					}
 				}
+				inner.pending_messages.extend(out_msgs);
 			},
 			PqWireMessage::RevokeAndAck(raa) => {
 				let mut inner = self.inner.lock().unwrap();
-				let entry = inner
-					.channels
-					.get_mut(&raa.channel_id)
-					.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
-				if entry.counterparty_node_id != sender_node_id {
-					return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+				let mut out_msgs = Vec::new();
+				{
+					let entry = inner
+						.channels
+						.get_mut(&raa.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry.state.receive_revoke_and_ack(&raa).map_err(map_err)?;
+					Self::flush_queued_updates_if_holding_turn(entry, &mut out_msgs)
+						.map_err(map_err)?;
 				}
-				entry.state.receive_revoke_and_ack(&raa).map_err(map_err)?;
+				inner.pending_messages.extend(out_msgs);
 			},
 			PqWireMessage::Shutdown(shutdown) => {
 				let mut inner = self.inner.lock().unwrap();
@@ -3649,6 +5510,9 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
 					}
 					entry.remote_closing_spk = Some(shutdown.scriptpubkey.clone());
+					if let Some(nonces) = shutdown.closing_nonces {
+						entry.state.receive_remote_closing_nonces(nonces).map_err(map_err)?;
+					}
 					if entry.closing_fee_sat.is_none() {
 						entry.closing_fee_sat = Some(shutdown.fee_satoshis);
 					}
@@ -3658,12 +5522,15 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 					let mut reply_shutdown = None;
 					if entry.local_closing_spk.is_none() {
 						if let Some(spk) = default_spk {
+							let closing_nonces =
+								entry.state.prepare_closing_nonces().map_err(map_err)?;
 							entry.local_closing_spk = Some(spk.clone());
 							reply_shutdown = Some(PqShutdownMsg {
 								channel_id: shutdown.channel_id,
 								scriptpubkey: spk,
 								fee_satoshis: entry.closing_fee_sat.unwrap_or(shutdown.fee_satoshis),
 								use_emergency_shrincs: entry.closing_emergency,
+								closing_nonces,
 							});
 						}
 					}
@@ -3746,6 +5613,56 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 				}
 				entry.pending_remote_splice_locked = Some(locked);
 			},
+			PqWireMessage::UpdateNoop(noop) => {
+				let mut inner = self.inner.lock().unwrap();
+				let maybe_yield = {
+					let entry = inner
+						.channels
+						.get_mut(&noop.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry.state.receive_update_noop(&noop).map_err(map_err)?
+				};
+				if let Some(y) = maybe_yield {
+					inner.pending_messages.push((sender_node_id, PqWireMessage::Yield(y)));
+				}
+			},
+			PqWireMessage::Yield(y) => {
+				let mut inner = self.inner.lock().unwrap();
+				let mut out_msgs = Vec::new();
+				{
+					let entry = inner
+						.channels
+						.get_mut(&y.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry.state.receive_yield(&y).map_err(map_err)?;
+					entry.turn_requested_sent = false;
+					Self::flush_queued_updates_if_holding_turn(entry, &mut out_msgs)
+						.map_err(map_err)?;
+				}
+				inner.pending_messages.extend(out_msgs);
+			},
+			PqWireMessage::ChannelReestablish(reest) => {
+				let mut inner = self.inner.lock().unwrap();
+				let replays = {
+					let entry = inner
+						.channels
+						.get_mut(&reest.channel_id)
+						.ok_or_else(|| map_err(PqChannelError::InvalidState("unknown channel_id")))?;
+					if entry.counterparty_node_id != sender_node_id {
+						return Err(map_err(PqChannelError::InvalidState("peer mismatch")));
+					}
+					entry.state.receive_channel_reestablish(&reest).map_err(map_err)?
+				};
+				for r in replays {
+					inner.pending_messages.push((sender_node_id, r));
+				}
+			},
 		}
 		Ok(())
 	}
@@ -3762,7 +5679,20 @@ impl<F: PqChannelSignerFactory> CustomMessageHandler for PqChannelManager<F> {
 	fn peer_connected(
 		&self, their_node_id: PublicKey, msg: &Init, _inbound: bool,
 	) -> Result<(), ()> {
-		self.inner.lock().unwrap().connected_peers.insert(their_node_id, msg.features.clone());
+		let mut inner = self.inner.lock().unwrap();
+		inner.connected_peers.insert(their_node_id, msg.features.clone());
+		let mut reestablish_msgs = Vec::new();
+		for entry in inner.channels.values_mut() {
+			if entry.counterparty_node_id == their_node_id
+				&& entry.state.phase == PqChannelPhase::Normal
+			{
+				if let Ok(reest) = entry.state.build_channel_reestablish() {
+					reestablish_msgs
+						.push((their_node_id, PqWireMessage::ChannelReestablish(reest)));
+				}
+			}
+		}
+		inner.pending_messages.extend(reestablish_msgs);
 		Ok(())
 	}
 
@@ -3843,10 +5773,62 @@ mod tests {
 		let stack = &wit[..wit.len() - 2];
 		let n_keys = expected_keys.len();
 		let eff_mode = match (mode, emergency) {
-			(PqChannelMode::HashstoneTree, true) => PqChannelMode::PureShrincs,
+			(PqChannelMode::HashstoneTree, true) => PqChannelMode::TripleBagged,
 			(PqChannelMode::HashstoneTree, false) => PqChannelMode::EccP521,
 			(other, _) => other,
 		};
+		// HashstoneTree 2-of-2 funding leaves (102 B fast or 202 B triple-bagged) use MuSig2-aggregated ECC legs!
+		if mode == PqChannelMode::HashstoneTree
+			&& expected_keys.len() == 2
+			&& expected_extra_top.is_empty()
+			&& (script_bytes.len() == 102 || script_bytes.len() == 202)
+		{
+			let agg_secp =
+				crate::ln::pq_musig2::secp_musig2_agg_key(expected_keys[0].0, expected_keys[1].0)
+					.unwrap();
+			let agg_p521 =
+				crate::ln::pq_musig2::p521_musig2_agg_key(expected_keys[0].1, expected_keys[1].1)
+					.unwrap();
+			if !emergency {
+				assert_eq!(stack.len(), 2, "fast MuSig2 funding witness expects [p521_agg, secp_agg]");
+				let mut secp_arr = [0u8; 64];
+				secp_arr.copy_from_slice(stack[1]);
+				let agg_sig = PqSignature::EccP521 { secp: secp_arr, p521: stack[0].to_vec() };
+				assert!(verify_pq_signature(
+					PqChannelMode::EccP521,
+					&agg_secp,
+					&agg_p521,
+					expected_keys[0].2,
+					&sh_secp,
+					&sh_p521,
+					&sh_shrincs,
+					&agg_sig,
+				));
+				return;
+			} else {
+				assert_eq!(
+					stack.len(),
+					4,
+					"triple-bagged MuSig2+SHRINCS funding witness expects [s2, s1, p521_agg, secp_agg]"
+				);
+				let mut secp_arr = [0u8; 64];
+				secp_arr.copy_from_slice(stack[3]);
+				let agg_sig = PqSignature::EccP521 { secp: secp_arr, p521: stack[2].to_vec() };
+				assert!(verify_pq_signature(
+					PqChannelMode::EccP521,
+					&agg_secp,
+					&agg_p521,
+					expected_keys[0].2,
+					&sh_secp,
+					&sh_p521,
+					&sh_shrincs,
+					&agg_sig,
+				));
+				assert!(verify_shrincs_signature(expected_keys[0].2, &sh_shrincs, stack[1]));
+				assert!(verify_shrincs_signature(expected_keys[1].2, &sh_shrincs, stack[0]));
+				return;
+			}
+		}
 		let legs_per_key = match eff_mode {
 			PqChannelMode::TripleBagged => 3,
 			PqChannelMode::Hybrid | PqChannelMode::P521Shrincs | PqChannelMode::EccP521 => 2,
@@ -4251,11 +6233,10 @@ mod tests {
 			let (mut alice, mut bob, _, _) = open_connected_pair_with_mode(mode, 3);
 			assert_eq!(alice.channel_crypto_type(), mode.to_crypto_type());
 
-			// Stateless normal modes must NOT have consumed any SHRINCS funding counter on open.
+			// HashstoneTree always dual-signs both leaves (consuming leaf 0 on commit 0),
+			// whereas pure ECC/P-521 modes never touch SHRINCS.
 			if !mode.has_shrincs_path() {
 				assert_eq!(alice.shrincs_funding_remaining(), None);
-			} else if !mode.consumes_shrincs_on_normal_path() {
-				assert_eq!(alice.shrincs_funding_remaining(), Some(8));
 			} else {
 				assert_eq!(alice.shrincs_funding_remaining(), Some(7));
 			}
@@ -4288,14 +6269,28 @@ mod tests {
 			let funding_txout = alice.funding_txout().unwrap();
 			let funding_tree = alice.funding_tree().unwrap();
 
-			// For HashstoneTree, verify BOTH normal stateless EccP521 close AND quantum-emergency SHRINCS close!
+			// For HashstoneTree, exchange closing MuSig2 nonces and verify BOTH fast MuSig2
+			// close AND triple-bagged emergency close (with 564 B unbalanced closing SHRINCS sigs!).
 			if mode == PqChannelMode::HashstoneTree {
-				assert_eq!(alice.shrincs_funding_remaining(), Some(8));
+				// 8 - 3 commitments (0, 1, 2) = 5 commitment leaves remaining!
+				assert_eq!(alice.shrincs_funding_remaining(), Some(5));
+				let na = alice.prepare_closing_nonces().unwrap().unwrap();
+				let nb = bob.prepare_closing_nonces().unwrap().unwrap();
+				alice.receive_remote_closing_nonces(nb).unwrap();
+				bob.receive_remote_closing_nonces(na).unwrap();
+
 				let close_emerg_b = bob
 					.sign_emergency_closing_tx(500, alice_spk.clone(), bob_spk.clone(), false)
 					.unwrap();
+				assert_eq!(close_emerg_b.emergency_shrincs_sig.len(), 564);
 				let close_emerg_tx = alice
-					.finalize_closing_tx(alice_spk.clone(), bob_spk.clone(), &close_emerg_b)
+					.finalize_closing_tx_with_options(
+						alice_spk.clone(),
+						bob_spk.clone(),
+						&close_emerg_b,
+						None,
+						true,
+					)
 					.unwrap();
 				let a_keys = alice.signer.pubkeys().role_keys(PqRole::Funding);
 				let b_keys = bob.signer.pubkeys().role_keys(PqRole::Funding);
@@ -4309,7 +6304,8 @@ mod tests {
 					&ordered,
 					&[],
 				);
-				assert_eq!(alice.shrincs_funding_remaining(), Some(7));
+				// Closing uses the unbalanced right spine, so commitment capacity stays at 5!
+				assert_eq!(alice.shrincs_funding_remaining(), Some(5));
 			} else {
 				let close_b = bob.sign_closing_tx(500, alice_spk.clone(), bob_spk.clone()).unwrap();
 				let close_tx = alice.finalize_closing_tx(alice_spk, bob_spk, &close_b).unwrap();
@@ -4528,6 +6524,7 @@ mod tests {
 
 		let pq_mgr_a = Arc::new(PqChannelManager::new(
 			PqChannelManagerConfig {
+				our_node_id: Some(id_a),
 				default_closing_script: Some(alice_close_spk.clone()),
 				..Default::default()
 			},
@@ -4535,6 +6532,7 @@ mod tests {
 		));
 		let pq_mgr_b = Arc::new(PqChannelManager::new(
 			PqChannelManagerConfig {
+				our_node_id: Some(id_b),
 				default_closing_script: Some(bob_close_spk.clone()),
 				..Default::default()
 			},
@@ -4717,10 +6715,10 @@ mod tests {
 		assert_eq!(chans_a.len(), 1);
 		assert_eq!(chans_a[0].local_balance_msat, 850_000_000);
 		assert_eq!(chans_a[0].remote_balance_msat, 150_000_000);
-		// HashstoneTree normal path consumed 0 SHRINCS counters!
-		assert_eq!(chans_a[0].shrincs_funding_remaining, Some(8));
+		// HashstoneTree always dual-signs both leaves (commits 0, 1, 2 consumed 3 of 8 leaves).
+		assert_eq!(chans_a[0].shrincs_funding_remaining, Some(5));
 
-		// 5. Cooperatively close over live PQNoise using the SHRINCS quantum-emergency leaf!
+		// 5. Cooperatively close over live PQNoise using the triple-bagged PQ emergency leaf!
 		pq_mgr_a.close_channel(cid, alice_close_spk, 500, true).unwrap();
 		pump(&pm_a, &mut desc_ab, &pm_b, &mut desc_ba);
 
@@ -4750,7 +6748,180 @@ mod tests {
 		};
 		assert_eq!(tx_a.compute_txid(), tx_b.compute_txid());
 		assert_eq!(pq_mgr_a.list_channels()[0].phase, PqChannelPhase::Closed);
-		// Emergency SHRINCS leaf consumed exactly 1 SHRINCS funding counter on each side.
-		assert_eq!(pq_mgr_a.list_channels()[0].shrincs_funding_remaining, Some(7));
+		// Cooperative close uses the shallow 564 B unbalanced closing spine, leaving commitment leaves at 5!
+		assert_eq!(pq_mgr_a.list_channels()[0].shrincs_funding_remaining, Some(5));
+	}
+
+	#[test]
+	fn hashstone_tree_unilateral_fast_and_triple_bagged_emergency_force_close_with_htlcs() {
+		let (mut alice, mut bob, _, _) =
+			open_connected_pair_with_mode(PqChannelMode::HashstoneTree, 3);
+
+		// Add an HTLC on commitment #1 so both fast and triple-bagged emergency leaves are dual-signed.
+		let preimage = PaymentPreimage([0x4c; 32]);
+		let payment_hash = PaymentHash(*Sha256::hash(&preimage.0).as_byte_array());
+		alice.add_htlc(true, 45_000_000, payment_hash, 500_000).unwrap();
+		bob.add_htlc(true, 45_000_000, payment_hash, 500_000).unwrap();
+
+		let cs_ab = alice.sign_next_remote_commitment().unwrap();
+		let PqWireMessage::CommitmentSigned(cs_ab) =
+			wire_roundtrip(&PqWireMessage::CommitmentSigned(cs_ab))
+		else {
+			unreachable!()
+		};
+		assert_eq!(cs_ab.htlc_signatures.len(), 1);
+		assert_eq!(cs_ab.emergency_htlc_signatures.len(), 1);
+		let raa_ba = bob.receive_commitment_signed(&cs_ab).unwrap();
+		alice.receive_revoke_and_ack(&raa_ba).unwrap();
+
+		let cs_ba = bob.sign_next_remote_commitment().unwrap();
+		let raa_ab = alice.receive_commitment_signed(&cs_ba).unwrap();
+		bob.receive_revoke_and_ack(&raa_ab).unwrap();
+
+		let funding_txout = alice.funding_txout().unwrap();
+		let funding_tree = alice.funding_tree().unwrap();
+		let a_pub = alice.signer.pubkeys().clone();
+		let b_pub = bob.signer.pubkeys().clone();
+		let a_keys = a_pub.role_keys(PqRole::Funding);
+		let b_keys = b_pub.role_keys(PqRole::Funding);
+		let ordered = if funding_tree.local_first { [a_keys, b_keys] } else { [b_keys, a_keys] };
+
+		let dest_a = p2mr_script_pubkey(&[0xaa; 32]);
+		let dest_b = p2mr_script_pubkey(&[0xbb; 32]);
+		let empty_preimages = new_hash_map();
+
+		// 1. Alice unilaterally force-closes via the TRIPLE-BAGGED PQ EMERGENCY leaf!
+		let emerg_bundle = alice
+			.build_holder_force_close_with_emergency(dest_a, &empty_preimages, 500, false, true)
+			.unwrap();
+		verify_p2mr_witness_for_mode(
+			PqChannelMode::HashstoneTree,
+			true,
+			&emerg_bundle.commitment_tx,
+			&funding_txout,
+			&ordered,
+			&[],
+		);
+		// Verify Alice's local emergency funding SHRINCS sig used the 564 B shallow closing leaf!
+		let wit_lens: Vec<usize> =
+			emerg_bundle.commitment_tx.input[0].witness.iter().map(|w| w.len()).collect();
+		assert!(wit_lens.contains(&564), "expected 564 B shallow SHRINCS sig: {:?}", wit_lens);
+
+		// Verify triple-bagged delayed to_local claim tx!
+		let to_local_tx = emerg_bundle.to_local_claim_tx.expect("emergency to_local claim");
+		let to_local_vout = to_local_tx.input[0].previous_output.vout as usize;
+		let a_del = alice.signer.pubkeys().role_keys(PqRole::DelayedPayment);
+		verify_p2mr_witness_for_mode(
+			PqChannelMode::HashstoneTree,
+			true,
+			&to_local_tx,
+			&emerg_bundle.commitment_tx.output[to_local_vout],
+			&[a_del],
+			&[],
+		);
+
+		// Verify triple-bagged HTLC-timeout tx using per-commitment depth-8 HTLC SHRINCS keys!
+		assert_eq!(emerg_bundle.htlc_txs.len(), 1);
+		let htlc_tx = &emerg_bundle.htlc_txs[0];
+		let htlc_vout = htlc_tx.input[0].previous_output.vout as usize;
+		let a_htlc_shrincs = alice.signer.per_commitment_htlc_shrincs_pubkey(1, true).unwrap();
+		let b_htlc_shrincs = bob.signer.per_commitment_htlc_shrincs_pubkey(1, false).unwrap();
+		let a_htlc_keys = (
+			&alice.signer.pubkeys().htlc_secp,
+			&alice.signer.pubkeys().htlc_p521,
+			&a_htlc_shrincs,
+		);
+		let b_htlc_keys = (
+			&bob.signer.pubkeys().htlc_secp,
+			&bob.signer.pubkeys().htlc_p521,
+			&b_htlc_shrincs,
+		);
+		verify_p2mr_witness_for_mode(
+			PqChannelMode::HashstoneTree,
+			true,
+			htlc_tx,
+			&emerg_bundle.commitment_tx.output[htlc_vout],
+			&[a_htlc_keys, b_htlc_keys],
+			&[],
+		);
+
+		// 2. Bob unilaterally force-closes via the FAST MuSig2 leaf!
+		let fast_bundle = bob
+			.build_holder_force_close_with_emergency(dest_b, &empty_preimages, 500, false, false)
+			.unwrap();
+		verify_p2mr_witness_for_mode(
+			PqChannelMode::HashstoneTree,
+			false,
+			&fast_bundle.commitment_tx,
+			&funding_txout,
+			&ordered,
+			&[],
+		);
+	}
+
+	#[test]
+	fn turn_based_baton_passing_and_reconnect_exact_replay() {
+		let (mut alice, mut bob, _, _) =
+			open_connected_pair_with_mode(PqChannelMode::HashstoneTree, 3);
+		// Exactly one peer starts HoldIdle and the other WaitIdle!
+		assert_ne!(alice.turn_state(), bob.turn_state());
+		let (holder, waiter) = if alice.turn_state() == PqTurnState::HoldIdle {
+			(&mut alice, &mut bob)
+		} else {
+			(&mut bob, &mut alice)
+		};
+		assert_eq!(holder.turn_state(), PqTurnState::HoldIdle);
+		assert_eq!(waiter.turn_state(), PqTurnState::WaitIdle);
+
+		// Waiter requests the turn baton via pq_update_noop -> holder yields via pq_yield!
+		let noop = waiter.request_turn().unwrap();
+		let PqWireMessage::UpdateNoop(noop) = wire_roundtrip(&PqWireMessage::UpdateNoop(noop))
+		else {
+			unreachable!()
+		};
+		let y = holder.receive_update_noop(&noop).unwrap().expect("immediate yield");
+		let PqWireMessage::Yield(y) = wire_roundtrip(&PqWireMessage::Yield(y)) else {
+			unreachable!()
+		};
+		waiter.receive_yield(&y).unwrap();
+		assert_eq!(holder.turn_state(), PqTurnState::WaitIdle);
+		assert_eq!(waiter.turn_state(), PqTurnState::HoldIdle);
+
+		// New holder starts a turn, signs commitment #1, then disconnects BEFORE delivery!
+		let preimage = PaymentPreimage([0x55; 32]);
+		let payment_hash = PaymentHash(*Sha256::hash(&preimage.0).as_byte_array());
+		let offered_by_opener = waiter.is_opener;
+		waiter.add_htlc(offered_by_opener, 10_000_000, payment_hash, 500_000).unwrap();
+		holder.add_htlc(offered_by_opener, 10_000_000, payment_hash, 500_000).unwrap();
+		assert_eq!(waiter.turn_state(), PqTurnState::Building);
+
+		let orig_cs = waiter.sign_next_remote_commitment().unwrap();
+		assert_eq!(waiter.turn_state(), PqTurnState::Signed);
+		let rem_before_reestablish = waiter.shrincs_funding_remaining();
+
+		// Reconnect: both sides exchange pq_channel_reestablish; waiter replays exact cached CS
+		// WITHOUT consuming any additional SHRINCS leaf!
+		let reest_holder = holder.build_channel_reestablish().unwrap();
+		let PqWireMessage::ChannelReestablish(reest_holder) =
+			wire_roundtrip(&PqWireMessage::ChannelReestablish(reest_holder))
+		else {
+			unreachable!()
+		};
+		let replays = waiter.receive_channel_reestablish(&reest_holder).unwrap();
+		assert_eq!(waiter.shrincs_funding_remaining(), rem_before_reestablish);
+		assert_eq!(replays.len(), 1);
+		let PqWireMessage::CommitmentSigned(replayed_cs) = &replays[0] else {
+			panic!("expected cached CommitmentSigned replay");
+		};
+		assert_eq!(replayed_cs, &orig_cs);
+
+		// Delivering the replayed CS completes the turn cleanly!
+		let raa = holder.receive_commitment_signed(replayed_cs).unwrap();
+		waiter.receive_revoke_and_ack(&raa).unwrap();
+		let counter_cs = holder.sign_next_remote_commitment().unwrap();
+		let final_raa = waiter.receive_commitment_signed(&counter_cs).unwrap();
+		holder.receive_revoke_and_ack(&final_raa).unwrap();
+		assert_eq!(waiter.turn_state(), PqTurnState::HoldIdle);
+		assert_eq!(holder.turn_state(), PqTurnState::WaitIdle);
 	}
 }

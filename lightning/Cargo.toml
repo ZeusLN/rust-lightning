@@ -31,7 +31,7 @@ pub_inmemory_signer_new = []
 std = ["chacha20-poly1305/std", "bdk_shrincs?/std"]
 
 # Experimental post-quantum Hashcover / Hashstone P2MR + TRUC v3 channels.
-pq_channels = ["dep:bdk_shrincs", "dep:p521-bitcoin", "std"]
+pq_channels = ["dep:bdk_shrincs", "dep:p521-bitcoin", "dep:p521", "dep:sha3", "std"]
 # Experimental hybrid post-quantum BOLT 8 P2P transport and BOLT 4 onion routing (ML-KEM-768).
 pq_p2p = ["dep:fips203", "std"]
 # Use libp521 draft 4 (132-byte P-521 signatures, verified by bip-p521-tapscript / rbitcoin today).
@@ -51,8 +51,10 @@ lightning-macros = { version = "0.2", path = "../lightning-macros" }
 
 bech32 = { version = "0.11.0", default-features = false }
 bitcoin = { version = "0.32.4", default-features = false, features = ["secp-recovery"] }
-bdk_shrincs = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "c064e1ec4e1f0011aec83c8a425a8f195d57a27f", default-features = false, optional = true }
+bdk_shrincs = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "80286aa8d9a78ac35321d2a8d56443b12c337643", default-features = false, optional = true }
 p521-bitcoin = { git = "https://github.com/darioAnongba/libp521-rs", rev = "b0ebfb30214c458ed277214ae7bb60de092d40e4", optional = true }
+p521 = { version = "0.14.1", optional = true }
+sha3 = { version = "0.10", optional = true }
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"], optional = true }
 chacha20-poly1305 = { version = "0.3.0", default-features = false }
 

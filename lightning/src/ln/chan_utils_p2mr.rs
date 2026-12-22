@@ -28,6 +28,7 @@ use bitcoin::transaction::{OutPoint, Transaction, TxIn, TxOut, Version};
 use bitcoin::{Sequence, Witness};
 
 use crate::ln::chan_utils::HTLCOutputInCommitment;
+use crate::ln::pq_musig2::{p521_musig2_agg_key, secp_musig2_agg_key};
 use crate::types::features::ChannelCryptoType;
 use crate::types::payment::PaymentHash;
 
@@ -143,12 +144,16 @@ impl PqChannelMode {
 			PqChannelMode::P521Shrincs => 40,
 			PqChannelMode::Hybrid => PQ_MAX_ACCEPTED_HTLCS,
 			PqChannelMode::PureShrincs => 48,
-			PqChannelMode::EccP521 | PqChannelMode::HashstoneTree => 165,
+			PqChannelMode::HashstoneTree => 60,
+			PqChannelMode::EccP521 => 165,
 			PqChannelMode::PureP521 => 241,
 		}
 	}
 
 	/// Returns true if normal-path commitment signing consumes a stateful SHRINCS signature.
+	///
+	/// Note: `HashstoneTree` always dual-signs its triple-bagged PQ emergency leaf off-chain on
+	/// every commitment update so unilateral PQ force-close is always ready if ECC breaks.
 	pub const fn consumes_shrincs_on_normal_path(self) -> bool {
 		matches!(
 			self,
@@ -156,6 +161,7 @@ impl PqChannelMode {
 				| PqChannelMode::PureShrincs
 				| PqChannelMode::TripleBagged
 				| PqChannelMode::P521Shrincs
+				| PqChannelMode::HashstoneTree
 		)
 	}
 
@@ -336,8 +342,9 @@ impl PqSignature {
 				Ok(PqSignature::P521Only(bytes.to_vec()))
 			},
 			PqChannelMode::HashstoneTree => {
-				// Normal path uses stateless EccP521 (195-196 B); emergency fallback uses
-				// SHRINCS (>= 548 B), so lengths are strictly disjoint on the wire.
+				// Fast path uses stateless EccP521 (195-196 B); emergency leaf uses TripleBagged
+				// (secp + P-521 + SHRINCS >= 744 B) or legacy ShrincsOnly (>= 548 B). All three
+				// have strictly disjoint wire lengths / headers.
 				if bytes.len() > SECP_SCHNORR_SIG_SIZE
 					&& Self::is_valid_p521_bytes(
 						&bytes[SECP_SCHNORR_SIG_SIZE..],
@@ -349,6 +356,16 @@ impl PqSignature {
 						secp,
 						p521: bytes[SECP_SCHNORR_SIG_SIZE..].to_vec(),
 					});
+				}
+				if bytes.len() > SECP_SCHNORR_SIG_SIZE + P521_SIGNATURE_SIZE {
+					if let Ok((p521, shrincs)) = Self::split_p521_and_shrincs(
+						&bytes[SECP_SCHNORR_SIG_SIZE..],
+						allow_hashtype_byte,
+					) {
+						let mut secp = [0u8; SECP_SCHNORR_SIG_SIZE];
+						secp.copy_from_slice(&bytes[..SECP_SCHNORR_SIG_SIZE]);
+						return Ok(PqSignature::TripleBagged { secp, p521, shrincs });
+					}
 				}
 				if Self::is_valid_shrincs_bytes(bytes, allow_hashtype_byte) {
 					return Ok(PqSignature::ShrincsOnly(bytes.to_vec()));
@@ -790,8 +807,10 @@ pub fn funding_local_first(
 /// Builds the 2-of-2 Hashcover / Hashstone `0xc0` funding output tree.
 ///
 /// Parties are canonically ordered by their 48-byte SHRINCS funding public key.
-/// For [`PqChannelMode::HashstoneTree`], produces a 2-leaf tree with stateless `EccP521` as
-/// `pqc_leaf` and `PureShrincs` as `emergency_leaf`.
+/// For [`PqChannelMode::HashstoneTree`], produces a 2-leaf MuSig2-aggregated tree:
+/// - `pqc_leaf` (fast path): `<P_secp_agg> OP_CHECKSIGVERIFY <P_p521_agg> OP_CHECKSIG`
+/// - `emergency_leaf` (triple-bagged PQ fallback):
+///   `<P_secp_agg> OP_CHECKSIGVERIFY <P_p521_agg> OP_CHECKSIGVERIFY <k1> OP_CHECKSHRINCSVERIFY <k2> OP_CHECKSHRINCS`
 pub fn build_funding_tree(
 	mode: PqChannelMode, local_shrincs: &ShrincsPublicKey, remote_shrincs: &ShrincsPublicKey,
 	local_secp: &XOnlyPublicKey, remote_secp: &XOnlyPublicKey, local_p521: &P521PublicKey,
@@ -804,10 +823,40 @@ pub fn build_funding_tree(
 		(remote_secp, remote_p521, remote_shrincs, local_secp, local_p521, local_shrincs)
 	};
 	if mode == PqChannelMode::HashstoneTree {
+		// Aggregate both ECC legs via BIP 327 secp256k1 MuSig2 and Hashstone P-521 MuSig2.
+		// Fall back to explicit 2-of-2 only if identical keys were supplied in a synthetic test.
+		if let (Ok(secp_agg), Ok(p521_agg)) =
+			(secp_musig2_agg_key(s1, s2), p521_musig2_agg_key(p1, p2))
+		{
+			let mut fast = Vec::with_capacity(110);
+			push_raw_bytes(&mut fast, &secp_agg.serialize());
+			fast.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			push_raw_bytes(&mut fast, &p521_agg);
+			fast.push(opcodes::OP_CHECKSIG.to_u8());
+
+			let mut emergency = Vec::with_capacity(210);
+			push_raw_bytes(&mut emergency, &secp_agg.serialize());
+			emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			push_raw_bytes(&mut emergency, &p521_agg);
+			emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			push_raw_bytes(&mut emergency, k1);
+			emergency.push(OP_CHECKSHRINCSVERIFY);
+			push_raw_bytes(&mut emergency, k2);
+			emergency.push(OP_CHECKSHRINCS);
+
+			let (tree, pqc_leaf, emergency_leaf) =
+				build_two_leaf(ScriptBuf::from_bytes(fast), ScriptBuf::from_bytes(emergency));
+			return PqFundingTree {
+				tree,
+				pqc_leaf,
+				emergency_leaf: Some(emergency_leaf),
+				local_first,
+			};
+		}
 		let mut normal = Vec::with_capacity(210);
 		append_multisig2(&mut normal, PqChannelMode::EccP521, s1, p1, k1, s2, p2, k2);
-		let mut emergency = Vec::with_capacity(110);
-		append_multisig2(&mut emergency, PqChannelMode::PureShrincs, s1, p1, k1, s2, p2, k2);
+		let mut emergency = Vec::with_capacity(320);
+		append_multisig2(&mut emergency, PqChannelMode::TripleBagged, s1, p1, k1, s2, p2, k2);
 		let (tree, pqc_leaf, emergency_leaf) =
 			build_two_leaf(ScriptBuf::from_bytes(normal), ScriptBuf::from_bytes(emergency));
 		return PqFundingTree { tree, pqc_leaf, emergency_leaf: Some(emergency_leaf), local_first };
@@ -816,6 +865,29 @@ pub fn build_funding_tree(
 	append_multisig2(&mut out, mode, s1, p1, k1, s2, p2, k2);
 	let (tree, pqc_leaf) = build_single_leaf(ScriptBuf::from_bytes(out));
 	PqFundingTree { tree, pqc_leaf, emergency_leaf: None, local_first }
+}
+
+/// Builds the witness for a [`PqChannelMode::HashstoneTree`] fast MuSig2 funding leaf spend
+/// (`<P_secp_agg> CHECKSIGVERIFY <P_p521_agg> CHECKSIG`).
+pub fn build_witness_funding_musig2_fast(
+	leaf: &P2mrLeaf, secp_agg_sig: &[u8; SECP_SCHNORR_SIG_SIZE], p521_agg_sig: &[u8],
+) -> Witness {
+	leaf.build_witness(&[p521_agg_sig.to_vec(), secp_agg_sig.to_vec()])
+}
+
+/// Builds the witness for a [`PqChannelMode::HashstoneTree`] triple-bagged MuSig2 + SHRINCS
+/// emergency funding leaf spend
+/// (`<P_secp_agg> CHECKSIGVERIFY <P_p521_agg> CHECKSIGVERIFY <k1> CHECKSHRINCSVERIFY <k2> CHECKSHRINCS`).
+pub fn build_witness_funding_musig2_triple(
+	leaf: &P2mrLeaf, secp_agg_sig: &[u8; SECP_SCHNORR_SIG_SIZE], p521_agg_sig: &[u8],
+	shrincs_sig1: &[u8], shrincs_sig2: &[u8],
+) -> Witness {
+	leaf.build_witness(&[
+		shrincs_sig2.to_vec(),
+		shrincs_sig1.to_vec(),
+		p521_agg_sig.to_vec(),
+		secp_agg_sig.to_vec(),
+	])
 }
 
 /// Builds the `to_local` (and HTLC tx output) P2MR tree.
@@ -843,7 +915,7 @@ pub fn build_to_local_tree(
 		let mut del_emerg = prefix;
 		append_check1(
 			&mut del_emerg,
-			PqChannelMode::PureShrincs,
+			PqChannelMode::TripleBagged,
 			delayed_secp,
 			delayed_p521,
 			delayed_shrincs,
@@ -856,7 +928,7 @@ pub fn build_to_local_tree(
 			revocation_shrincs,
 		);
 		let rev_emerg = build_revoke_script(
-			PqChannelMode::PureShrincs,
+			PqChannelMode::TripleBagged,
 			revocation_hash,
 			revocation_secp,
 			revocation_p521,
@@ -910,10 +982,10 @@ pub fn build_to_remote_tree(
 			payment_p521,
 			payment_shrincs,
 		);
-		let mut emergency = Vec::with_capacity(64);
+		let mut emergency = Vec::with_capacity(160);
 		append_check1(
 			&mut emergency,
-			PqChannelMode::PureShrincs,
+			PqChannelMode::TripleBagged,
 			payment_secp,
 			payment_p521,
 			payment_shrincs,
@@ -974,7 +1046,7 @@ pub fn build_offered_htlc_tree(
 
 	if mode == PqChannelMode::HashstoneTree {
 		let (ns, nt, nr) = make_scripts(PqChannelMode::EccP521);
-		let (es, et, er) = make_scripts(PqChannelMode::PureShrincs);
+		let (es, et, er) = make_scripts(PqChannelMode::TripleBagged);
 		let (tree, success_leaf, timeout_leaf, revoke_leaf, es_leaf, et_leaf, er_leaf) =
 			build_dual_three_leaf(ns, nt, nr, es, et, er);
 		return PqHtlcTree {
@@ -1053,7 +1125,7 @@ pub fn build_received_htlc_tree(
 
 	if mode == PqChannelMode::HashstoneTree {
 		let (ns, nt, nr) = make_scripts(PqChannelMode::EccP521);
-		let (es, et, er) = make_scripts(PqChannelMode::PureShrincs);
+		let (es, et, er) = make_scripts(PqChannelMode::TripleBagged);
 		let (tree, success_leaf, timeout_leaf, revoke_leaf, es_leaf, et_leaf, er_leaf) =
 			build_dual_three_leaf(ns, nt, nr, es, et, er);
 		return PqHtlcTree {
@@ -1859,8 +1931,16 @@ mod tests {
 		);
 
 		// --- Hashstone P-521 & Triple-Bagged script layout sanity checks ---
-		let p_a = [0x02u8; P521_PUBLIC_KEY_SIZE];
-		let p_b = [0x03u8; P521_PUBLIC_KEY_SIZE];
+		let mut sk_a_bytes = [0x12u8; P521_PUBLIC_KEY_SIZE];
+		sk_a_bytes[0] = 0x00;
+		let mut sk_b_bytes = [0x34u8; P521_PUBLIC_KEY_SIZE];
+		sk_b_bytes[0] = 0x00;
+		#[cfg(feature = "p521-draft4")]
+		use p521_bitcoin::v4 as p521_test;
+		#[cfg(not(feature = "p521-draft4"))]
+		use p521_bitcoin::v6 as p521_test;
+		let p_a = p521_test::SigningKey::from_bytes(&sk_a_bytes).unwrap().public_key().to_bytes();
+		let p_b = p521_test::SigningKey::from_bytes(&sk_b_bytes).unwrap().public_key().to_bytes();
 		let tf =
 			build_funding_tree(PqChannelMode::TripleBagged, &k_a, &k_b, &s_a, &s_b, &p_a, &p_b);
 		// 2*(1+32+1) + 2*(1+66+1) + 2*(1+48+1) = 68 + 136 + 100 = 304 bytes
@@ -1868,11 +1948,16 @@ mod tests {
 		assert_eq!(tf.pqc_leaf.control_block(), vec![0xc1]);
 		let ht =
 			build_funding_tree(PqChannelMode::HashstoneTree, &k_a, &k_b, &s_a, &s_b, &p_a, &p_b);
+		let ht_rev =
+			build_funding_tree(PqChannelMode::HashstoneTree, &k_b, &k_a, &s_b, &s_a, &p_b, &p_a);
+		assert_eq!(ht.tree.script_pubkey, ht_rev.tree.script_pubkey);
 		assert!(ht.emergency_leaf.is_some());
 		assert_eq!(ht.pqc_leaf.control_block().len(), 33);
 		assert_eq!(ht.emergency_leaf.as_ref().unwrap().control_block().len(), 33);
-		assert_eq!(ht.pqc_leaf.script.len(), 204); // 2*(1+32+1) + 2*(1+66+1)
-		assert_eq!(ht.emergency_leaf.as_ref().unwrap().script.len(), 100); // 2*(1+48+1)
+		// Fast MuSig2 leaf: <P_secp_agg(32)> CHECKSIGVERIFY <P_p521_agg(66)> CHECKSIG = 34 + 68 = 102 B
+		assert_eq!(ht.pqc_leaf.script.len(), 102);
+		// Emergency triple-bagged leaf: <P_secp_agg(32)> CHECKSIGVERIFY <P_p521_agg(66)> CHECKSIGVERIFY <k1(48)> CHECKSHRINCSVERIFY <k2(48)> CHECKSHRINCS = 102 + 100 = 202 B
+		assert_eq!(ht.emergency_leaf.as_ref().unwrap().script.len(), 202);
 	}
 
 	#[test]
