@@ -19,10 +19,7 @@ use bitcoin::hashes::hmac::{Hmac, HmacEngine};
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::{Hash, HashEngine};
 use bitcoin::secp256k1::{self, Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey};
-#[cfg(feature = "p521-draft4")]
 use p521_bitcoin::v4 as p521_draft;
-#[cfg(not(feature = "p521-draft4"))]
-use p521_bitcoin::v6 as p521_draft;
 
 use crate::ln::chan_utils_p2mr::{
 	revocation_hash_from_secret, P521PublicKey, PqChannelMode, PqSignature, ShrincsPublicKey,

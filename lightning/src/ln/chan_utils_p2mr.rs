@@ -34,15 +34,12 @@ use crate::types::payment::PaymentHash;
 
 use crate::prelude::*;
 
-/// BIP 342 tapscript leaf version used by Hashcover P2MR outputs.
-pub const LEAF_VERSION_TAPSCRIPT: u8 = 0xc0;
-
-/// Hashcover `OP_CHECKSHRINCS` (redefined from `OP_SUCCESS210`).
-pub const OP_CHECKSHRINCS: u8 = 0xd2;
-/// Hashcover `OP_CHECKSHRINCSVERIFY` (redefined from `OP_SUCCESS211`).
-pub const OP_CHECKSHRINCSVERIFY: u8 = 0xd3;
-/// Hashcover `OP_CHECKSHRINCSADD` (redefined from `OP_SUCCESS212`).
-pub const OP_CHECKSHRINCSADD: u8 = 0xd4;
+/// Hashstone `0xc2` tapscript leaf version (`bip-tapscript-c2`) used by P2MR outputs.
+///
+/// Under leaf version `0xc2`, standard `OP_CHECKSIG` / `OP_CHECKSIGVERIFY` / `OP_CHECKSIGADD`
+/// dispatch by public key length (`32 B` secp256k1, `48 B` SHRINCS, `66 B` P-521) with a
+/// uniform 6,000-byte stack element limit.
+pub const LEAF_VERSION_TAPSCRIPT: u8 = 0xc2;
 
 /// Byte length of a bare Hashcover SHRINCS public key.
 pub const SHRINCS_PUBLIC_KEY_SIZE: usize = 48;
@@ -72,8 +69,8 @@ pub const HASHCOVER_SHRINCS_CTX: &[u8] = b"bitcoin/tapscript";
 /// Byte length of a Hashstone packed66 P-521 (`secp521r1`) public key.
 pub const P521_PUBLIC_KEY_SIZE: usize = 66;
 /// Byte length of a Hashstone P-521 Schnorr signature (`SIGHASH_DEFAULT`, no hashtype byte):
-/// 132 bytes under `p521-draft4` (verified by `bip-p521-tapscript` / `rbitcoin`), 131 under draft 6.
-pub const P521_SIGNATURE_SIZE: usize = if cfg!(feature = "p521-draft4") { 132 } else { 131 };
+/// 132 bytes per `bip-p521-schnorr` (`libp521/v4`, `packed66`, framed SHAKE256).
+pub const P521_SIGNATURE_SIZE: usize = 132;
 
 /// Pay-to-Anchor (P2A) scriptPubKey (`OP_1 <0x4e73>`) used on TRUC v3 commitments.
 pub const P2A_SCRIPT_BYTES: [u8; 4] = [0x51, 0x02, 0x4e, 0x73];
@@ -598,7 +595,7 @@ fn append_check1_leaf(
 			push_raw_bytes(out, p521_pk);
 			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, shrincs_pk);
-			out.push(OP_CHECKSHRINCS);
+			out.push(opcodes::OP_CHECKSIG.to_u8());
 		},
 		(PqChannelMode::P521Tree, false) => {
 			push_raw_bytes(out, p521_pk);
@@ -608,7 +605,7 @@ fn append_check1_leaf(
 			push_raw_bytes(out, p521_pk);
 			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, shrincs_pk);
-			out.push(OP_CHECKSHRINCS);
+			out.push(opcodes::OP_CHECKSIG.to_u8());
 		},
 	}
 }
@@ -650,12 +647,12 @@ fn append_multisig2_leaf(
 			push_raw_bytes(out, p2);
 			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, k1);
-			out.push(OP_CHECKSHRINCSVERIFY);
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			if let Some(max_len) = max_k2_shrincs_sig_len {
 				append_shrincs_size_bound(out, max_len);
 			}
 			push_raw_bytes(out, k2);
-			out.push(OP_CHECKSHRINCS);
+			out.push(opcodes::OP_CHECKSIG.to_u8());
 		},
 		(PqChannelMode::P521Tree, false) => {
 			push_raw_bytes(out, p1);
@@ -669,12 +666,12 @@ fn append_multisig2_leaf(
 			push_raw_bytes(out, p2);
 			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, k1);
-			out.push(OP_CHECKSHRINCSVERIFY);
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			if let Some(max_len) = max_k2_shrincs_sig_len {
 				append_shrincs_size_bound(out, max_len);
 			}
 			push_raw_bytes(out, k2);
-			out.push(OP_CHECKSHRINCS);
+			out.push(opcodes::OP_CHECKSIG.to_u8());
 		},
 	}
 }
@@ -741,9 +738,9 @@ pub fn build_funding_tree(
 				push_raw_bytes(&mut emergency, &p521_agg);
 				emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 				push_raw_bytes(&mut emergency, k1);
-				emergency.push(OP_CHECKSHRINCSVERIFY);
+				emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 				push_raw_bytes(&mut emergency, k2);
-				emergency.push(OP_CHECKSHRINCS);
+				emergency.push(opcodes::OP_CHECKSIG.to_u8());
 
 				let (tree, pqc_leaf, emergency_leaf) =
 					build_two_leaf(ScriptBuf::from_bytes(fast), ScriptBuf::from_bytes(emergency));
@@ -772,9 +769,9 @@ pub fn build_funding_tree(
 				push_raw_bytes(&mut emergency, &p521_agg);
 				emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 				push_raw_bytes(&mut emergency, k1);
-				emergency.push(OP_CHECKSHRINCSVERIFY);
+				emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 				push_raw_bytes(&mut emergency, k2);
-				emergency.push(OP_CHECKSHRINCS);
+				emergency.push(opcodes::OP_CHECKSIG.to_u8());
 
 				let (tree, pqc_leaf, emergency_leaf) =
 					build_two_leaf(ScriptBuf::from_bytes(fast), ScriptBuf::from_bytes(emergency));
@@ -1610,10 +1607,7 @@ mod tests {
 		sk_a_bytes[0] = 0x00;
 		let mut sk_b_bytes = [0x34u8; P521_PUBLIC_KEY_SIZE];
 		sk_b_bytes[0] = 0x00;
-		#[cfg(feature = "p521-draft4")]
 		use p521_bitcoin::v4 as p521_test;
-		#[cfg(not(feature = "p521-draft4"))]
-		use p521_bitcoin::v6 as p521_test;
 		let p_a = p521_test::SigningKey::from_bytes(&sk_a_bytes).unwrap().public_key().to_bytes();
 		let p_b = p521_test::SigningKey::from_bytes(&sk_b_bytes).unwrap().public_key().to_bytes();
 
@@ -1628,9 +1622,15 @@ mod tests {
 		assert_eq!(ht.tree.script_pubkey.len(), 34);
 		assert_eq!(ht.tree.script_pubkey.as_bytes()[0], 0x52);
 		assert_eq!(ht.pqc_leaf.control_block().len(), 33);
+		assert_eq!(ht.pqc_leaf.control_block()[0], 0xc3);
 		assert_eq!(ht.emergency_leaf.as_ref().unwrap().control_block().len(), 33);
+		assert_eq!(ht.emergency_leaf.as_ref().unwrap().control_block()[0], 0xc3);
 		assert_eq!(ht.pqc_leaf.script.len(), 102);
 		assert_eq!(ht.emergency_leaf.as_ref().unwrap().script.len(), 202);
+		assert_eq!(
+			*ht.emergency_leaf.as_ref().unwrap().script.as_bytes().last().unwrap(),
+			opcodes::OP_CHECKSIG.to_u8()
+		);
 
 		// Tier 2: P521Tree (P-521 fast leaf 68 B, P-521+SHRINCS emergency leaf 168 B)
 		let pt = build_funding_tree(PqChannelMode::P521Tree, &k_a, &k_b, &s_a, &s_b, &p_a, &p_b);
@@ -1762,10 +1762,7 @@ mod tests {
 		sk_a_bytes[0] = 0x00;
 		let mut sk_b_bytes = [0x34u8; P521_PUBLIC_KEY_SIZE];
 		sk_b_bytes[0] = 0x00;
-		#[cfg(feature = "p521-draft4")]
 		use p521_bitcoin::v4 as p521_test;
-		#[cfg(not(feature = "p521-draft4"))]
-		use p521_bitcoin::v6 as p521_test;
 		let p_a = p521_test::SigningKey::from_bytes(&sk_a_bytes).unwrap().public_key().to_bytes();
 		let p_b = p521_test::SigningKey::from_bytes(&sk_b_bytes).unwrap().public_key().to_bytes();
 

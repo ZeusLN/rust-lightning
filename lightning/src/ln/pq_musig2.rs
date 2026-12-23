@@ -25,10 +25,7 @@ use p521::elliptic_curve::ops::Reduce;
 use p521::elliptic_curve::sec1::ToSec1Point;
 use p521::elliptic_curve::Group;
 use p521::{FieldBytes as P521FieldBytes, ProjectivePoint as P521Point, Scalar as P521Scalar};
-#[cfg(feature = "p521-draft4")]
 use p521_bitcoin::v4 as p521_draft;
-#[cfg(not(feature = "p521-draft4"))]
-use p521_bitcoin::v6 as p521_draft;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;
 
@@ -354,10 +351,7 @@ fn p521_expand<const N: usize>(tag: &str, parts: &[&[u8]]) -> [u8; N] {
 		h.update(&(data.len() as u64).to_be_bytes());
 		h.update(data);
 	};
-	#[cfg(feature = "p521-draft4")]
 	let domain: &[u8] = b"libp521/v4";
-	#[cfg(not(feature = "p521-draft4"))]
-	let domain: &[u8] = b"libp521/v6";
 	frame(&mut h, domain);
 	frame(&mut h, b"SHAKE256");
 	frame(&mut h, tag.as_bytes());
@@ -371,21 +365,12 @@ fn p521_expand<const N: usize>(tag: &str, parts: &[&[u8]]) -> [u8; N] {
 }
 
 fn p521_reduce(bytes: &[u8; 66]) -> P521Scalar {
-	#[cfg(feature = "p521-draft4")]
-	{
-		let mut low = *bytes;
-		low[0] = 0;
-		let mut radix = P521FieldBytes::default();
-		radix[0] = 1;
-		P521Scalar::from(u64::from(bytes[0])) * P521Scalar::reduce(&radix)
-			+ P521Scalar::reduce(&P521FieldBytes::from(low))
-	}
-	#[cfg(not(feature = "p521-draft4"))]
-	{
-		let mut masked = *bytes;
-		masked[0] &= 1;
-		P521Scalar::reduce(&P521FieldBytes::from(masked))
-	}
+	let mut low = *bytes;
+	low[0] = 0;
+	let mut radix = P521FieldBytes::default();
+	radix[0] = 1;
+	P521Scalar::from(u64::from(bytes[0])) * P521Scalar::reduce(&radix)
+		+ P521Scalar::reduce(&P521FieldBytes::from(low))
 }
 
 fn p521_draw(tag: &str, parts: &[&[u8]]) -> P521Scalar {
@@ -393,17 +378,7 @@ fn p521_draw(tag: &str, parts: &[&[u8]]) -> P521Scalar {
 }
 
 fn p521_challenge(r_bytes: &[u8; 66], q_bytes: &[u8; 66], msg: &[u8; 32]) -> P521Scalar {
-	#[cfg(feature = "p521-draft4")]
-	{
-		p521_draw("schnorr/challenge", &[r_bytes, q_bytes, msg])
-	}
-	#[cfg(not(feature = "p521-draft4"))]
-	{
-		let digest = p521_expand::<32>("schnorr/challenge", &[r_bytes, q_bytes, msg]);
-		let mut padded = P521FieldBytes::default();
-		padded[34..].copy_from_slice(&digest);
-		P521Scalar::reduce(&padded)
-	}
+	p521_draw("schnorr/challenge", &[r_bytes, q_bytes, msg])
 }
 
 fn p521_point_from_packed(packed: &[u8; 66]) -> Result<P521Point, ()> {

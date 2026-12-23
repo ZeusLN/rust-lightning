@@ -51,7 +51,7 @@ lightning-macros = { version = "0.2", path = "../lightning-macros" }
 
 bech32 = { version = "0.11.0", default-features = false }
 bitcoin = { version = "0.32.4", default-features = false, features = ["secp-recovery"] }
-bdk_shrincs = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "80286aa8d9a78ac35321d2a8d56443b12c337643", default-features = false, optional = true }
+bdk_shrincs = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "4d8946acd12363f7efb778c81a5b775d859bbb5c", default-features = false, optional = true }
 p521-bitcoin = { git = "https://github.com/darioAnongba/libp521-rs", rev = "b0ebfb30214c458ed277214ae7bb60de092d40e4", optional = true }
 p521 = { version = "0.14.1", optional = true }
 sha3 = { version = "0.10", optional = true }
