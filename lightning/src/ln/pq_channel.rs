@@ -29,7 +29,8 @@ use crate::ln::chan_utils_p2mr::{
 	p2mr_sighash_p521, p2mr_sighash_secp, p2mr_sighash_shrincs, pq_commitment_obscure_factor,
 	revocation_hash_from_secret, BuiltPqCommitmentTransaction, P2mrLeaf, P521PublicKey,
 	PqChannelMode, PqCommitmentOutputKind, PqCommitmentParams, PqFundingTree, PqSignature,
-	ShrincsPublicKey, P521_PUBLIC_KEY_SIZE, PQ_MAX_WIRE_HTLCS, SHRINCS_PUBLIC_KEY_SIZE,
+	ShrincsPublicKey, MAX_PRE_SIGNED_HTLC_SHRINCS_SIG_SIZE, P521_PUBLIC_KEY_SIZE,
+	PQ_MAX_WIRE_HTLCS, SHRINCS_PUBLIC_KEY_SIZE,
 };
 use crate::ln::msgs::{DecodeError, Init, LightningError};
 use crate::ln::peer_handler::CustomMessageHandler;
@@ -3151,6 +3152,16 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 						"emergency HTLC signature variant mismatch",
 					));
 				}
+				let shrincs_leg_len = match &parsed_esig {
+					PqSignature::TripleBagged { shrincs, .. }
+					| PqSignature::P521Shrincs { shrincs, .. } => shrincs.len(),
+					_ => 0,
+				};
+				if shrincs_leg_len > MAX_PRE_SIGNED_HTLC_SHRINCS_SIG_SIZE {
+					return Err(PqChannelError::InvalidSignature(
+						"emergency HTLC SHRINCS signature exceeds stateful depth-8 bound",
+					));
+				}
 				let emerg_leaf = if htlc.offered {
 					tree.emergency_timeout_leaf.as_ref()
 				} else {
@@ -4040,7 +4051,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 						let Some(preimage) = preimages.get(&htlc.payment_hash) else { continue };
 						let mut claim = build_p2mr_claim_transaction(
 							OutPoint { txid: commit_txid, vout: vout as u32 },
-							Sequence::ENABLE_RBF_NO_LOCKTIME,
+							Sequence::from_height(1),
 							LockTime::ZERO,
 							out.amount_sat - claim_fee_sat,
 							destination_spk.clone(),
@@ -4072,7 +4083,7 @@ impl<S: PqChannelSigner> PqChannelState<S> {
 					} else {
 						let mut claim = build_p2mr_claim_transaction(
 							OutPoint { txid: commit_txid, vout: vout as u32 },
-							Sequence::ENABLE_RBF_NO_LOCKTIME,
+							Sequence::from_height(1),
 							LockTime::from_consensus(htlc.cltv_expiry),
 							out.amount_sat - claim_fee_sat,
 							destination_spk.clone(),
@@ -6737,5 +6748,60 @@ mod tests {
 		holder.receive_revoke_and_ack(&final_raa).unwrap();
 		assert_eq!(waiter.turn_state(), PqTurnState::HoldIdle);
 		assert_eq!(holder.turn_state(), PqTurnState::WaitIdle);
+	}
+
+	#[test]
+	fn rejects_stateless_emergency_htlc_bloat_and_enforces_direct_htlc_csv1() {
+		let (mut alice, mut bob, store_a, _store_b) = open_connected_pair(3);
+		let preimage = PaymentPreimage([0xcd; 32]);
+		let payment_hash = PaymentHash(*Sha256::hash(&preimage.0).as_byte_array());
+		alice.add_htlc(true, 25_000_000, payment_hash, 500_000).unwrap();
+		bob.add_htlc(true, 25_000_000, payment_hash, 500_000).unwrap();
+
+		// Simulate a malicious/griefing peer signing emergency HTLCs with 5,777 B stateless sigs.
+		store_a.set_force_stateless(true);
+		let bloated_cs = alice.sign_next_remote_commitment().unwrap();
+		assert_eq!(bloated_cs.emergency_htlc_signatures.len(), 1);
+		assert!(bloated_cs.emergency_htlc_signatures[0].1.len() > 5_000);
+
+		// Bob MUST reject the bloated pre-signed HTLC signature BEFORE sending revoke_and_ack!
+		let err = bob.receive_commitment_signed(&bloated_cs).unwrap_err();
+		assert_eq!(
+			err,
+			PqChannelError::InvalidSignature(
+				"emergency HTLC SHRINCS signature exceeds stateful depth-8 bound",
+			)
+		);
+		assert_eq!(bob.local_commit_num, 0);
+
+		// Now verify direct HTLC claims on a valid counterparty commitment enforce 1 OP_CSV.
+		let (mut alice2, mut bob2, _, _) = open_connected_pair(3);
+		let preimage2 = PaymentPreimage([0xef; 32]);
+		let payment_hash2 = PaymentHash(*Sha256::hash(&preimage2.0).as_byte_array());
+		alice2.add_htlc(true, 25_000_000, payment_hash2, 500_000).unwrap();
+		bob2.add_htlc(true, 25_000_000, payment_hash2, 500_000).unwrap();
+		let cs_ab = alice2.sign_next_remote_commitment().unwrap();
+		let raa_ba = bob2.receive_commitment_signed(&cs_ab).unwrap();
+		alice2.receive_revoke_and_ack(&raa_ba).unwrap();
+		let cs_ba = bob2.sign_next_remote_commitment().unwrap();
+		let raa_ab = alice2.receive_commitment_signed(&cs_ba).unwrap();
+		bob2.receive_revoke_and_ack(&raa_ab).unwrap();
+
+		// Alice force-closes with the offered HTLC; Bob claims it directly with preimage.
+		let dest = p2mr_script_pubkey(&[0xdd; 32]);
+		let empty = new_hash_map();
+		let alice_fc = alice2.build_holder_force_close(dest.clone(), &empty, 500, false).unwrap();
+		let mut bob_preimages = new_hash_map();
+		bob_preimages.insert(payment_hash2, preimage2);
+		let outcome = bob2
+			.handle_counterparty_commitment(&alice_fc.commitment_tx, dest, &bob_preimages, 500, false)
+			.unwrap();
+		match outcome {
+			CounterpartyCloseOutcome::HonestClose { htlc_claim_txs, .. } => {
+				assert_eq!(htlc_claim_txs.len(), 1);
+				assert_eq!(htlc_claim_txs[0].input[0].sequence, Sequence::from_height(1));
+			},
+			other => panic!("expected HonestClose, got {:?}", other),
+		}
 	}
 }

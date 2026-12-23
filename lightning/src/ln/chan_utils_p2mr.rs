@@ -48,6 +48,13 @@ pub const OP_CHECKSHRINCSADD: u8 = 0xd4;
 pub const SHRINCS_PUBLIC_KEY_SIZE: usize = 48;
 /// Byte length of a balanced depth-8 stateful SHRINCS signature (256 sigs/key).
 pub const SHRINCS_STATEFUL_DEPTH8_SIG_SIZE: usize = 660;
+/// Maximum allowed SHRINCS signature byte length on pre-signed per-commitment depth-8 HTLC
+/// emergency leaves (`660 B` stateful depth-8 signature + optional 1-byte BIP 342 sighash type).
+///
+/// Enforced on-chain via `OP_SIZE <661> OP_LESSTHANOREQUAL OP_VERIFY` before the counterparty's
+/// `OP_CHECKSHRINCS` check in pre-signed HTLC leaves and off-chain in `receive_commitment_signed`
+/// prior to revocation, blocking `5,777 B` stateless witness-bloat griefing.
+pub const MAX_PRE_SIGNED_HTLC_SHRINCS_SIG_SIZE: usize = SHRINCS_STATEFUL_DEPTH8_SIG_SIZE + 1;
 /// Byte length of a stateless SLH-DSA fallback SHRINCS signature.
 pub const SHRINCS_STATELESS_SIG_SIZE: usize = 5777;
 /// Byte length of a BIP 340 Schnorr signature (`SIGHASH_DEFAULT`, no hashtype byte).
@@ -606,10 +613,21 @@ fn append_check1_leaf(
 	}
 }
 
+fn append_shrincs_size_bound(out: &mut Vec<u8>, max_sig_len: usize) {
+	let guard = Builder::new()
+		.push_opcode(opcodes::OP_SIZE)
+		.push_int(max_sig_len as i64)
+		.push_opcode(opcodes::OP_LESSTHANOREQUAL)
+		.push_opcode(opcodes::OP_VERIFY)
+		.into_script()
+		.into_bytes();
+	out.extend_from_slice(&guard);
+}
+
 fn append_multisig2_leaf(
 	out: &mut Vec<u8>, mode: PqChannelMode, emergency: bool, s1: &XOnlyPublicKey,
 	p1: &P521PublicKey, k1: &ShrincsPublicKey, s2: &XOnlyPublicKey, p2: &P521PublicKey,
-	k2: &ShrincsPublicKey,
+	k2: &ShrincsPublicKey, max_k2_shrincs_sig_len: Option<usize>,
 ) {
 	match (mode, emergency) {
 		(PqChannelMode::HashstoneTree, false) => {
@@ -633,6 +651,9 @@ fn append_multisig2_leaf(
 			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, k1);
 			out.push(OP_CHECKSHRINCSVERIFY);
+			if let Some(max_len) = max_k2_shrincs_sig_len {
+				append_shrincs_size_bound(out, max_len);
+			}
 			push_raw_bytes(out, k2);
 			out.push(OP_CHECKSHRINCS);
 		},
@@ -649,6 +670,9 @@ fn append_multisig2_leaf(
 			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, k1);
 			out.push(OP_CHECKSHRINCSVERIFY);
+			if let Some(max_len) = max_k2_shrincs_sig_len {
+				append_shrincs_size_bound(out, max_len);
+			}
 			push_raw_bytes(out, k2);
 			out.push(OP_CHECKSHRINCS);
 		},
@@ -660,10 +684,15 @@ fn build_revoke_script_leaf(
 	revocation_secp: &XOnlyPublicKey, revocation_p521: &P521PublicKey,
 	revocation_shrincs: &ShrincsPublicKey,
 ) -> ScriptBuf {
-	let mut out = Vec::with_capacity(192);
-	out.push(opcodes::OP_SHA256.to_u8());
-	push_raw_bytes(&mut out, revocation_hash);
-	out.push(opcodes::OP_EQUALVERIFY.to_u8());
+	let mut out = Builder::new()
+		.push_opcode(opcodes::OP_SIZE)
+		.push_int(32)
+		.push_opcode(opcodes::OP_EQUALVERIFY)
+		.push_opcode(opcodes::OP_SHA256)
+		.push_slice(*revocation_hash)
+		.push_opcode(opcodes::OP_EQUALVERIFY)
+		.into_script()
+		.into_bytes();
 	append_check1_leaf(&mut out, mode, emergency, revocation_secp, revocation_p521, revocation_shrincs);
 	ScriptBuf::from_bytes(out)
 }
@@ -726,9 +755,9 @@ pub fn build_funding_tree(
 				};
 			}
 			let mut normal = Vec::with_capacity(210);
-			append_multisig2_leaf(&mut normal, mode, false, s1, p1, k1, s2, p2, k2);
+			append_multisig2_leaf(&mut normal, mode, false, s1, p1, k1, s2, p2, k2, None);
 			let mut emergency = Vec::with_capacity(320);
-			append_multisig2_leaf(&mut emergency, mode, true, s1, p1, k1, s2, p2, k2);
+			append_multisig2_leaf(&mut emergency, mode, true, s1, p1, k1, s2, p2, k2, None);
 			let (tree, pqc_leaf, emergency_leaf) =
 				build_two_leaf(ScriptBuf::from_bytes(normal), ScriptBuf::from_bytes(emergency));
 			PqFundingTree { tree, pqc_leaf, emergency_leaf: Some(emergency_leaf), local_first }
@@ -757,9 +786,9 @@ pub fn build_funding_tree(
 				};
 			}
 			let mut normal = Vec::with_capacity(144);
-			append_multisig2_leaf(&mut normal, mode, false, s1, p1, k1, s2, p2, k2);
+			append_multisig2_leaf(&mut normal, mode, false, s1, p1, k1, s2, p2, k2, None);
 			let mut emergency = Vec::with_capacity(256);
-			append_multisig2_leaf(&mut emergency, mode, true, s1, p1, k1, s2, p2, k2);
+			append_multisig2_leaf(&mut emergency, mode, true, s1, p1, k1, s2, p2, k2, None);
 			let (tree, pqc_leaf, emergency_leaf) =
 				build_two_leaf(ScriptBuf::from_bytes(normal), ScriptBuf::from_bytes(emergency));
 			PqFundingTree { tree, pqc_leaf, emergency_leaf: Some(emergency_leaf), local_first }
@@ -877,6 +906,9 @@ pub fn build_offered_htlc_tree(
 ) -> PqHtlcTree {
 	let make_scripts = |emergency: bool| {
 		let mut success = Builder::new()
+			.push_int(1)
+			.push_opcode(opcodes::OP_CSV)
+			.push_opcode(opcodes::OP_DROP)
 			.push_opcode(opcodes::OP_SIZE)
 			.push_int(32)
 			.push_opcode(opcodes::OP_EQUALVERIFY)
@@ -894,7 +926,7 @@ pub fn build_offered_htlc_tree(
 			remote_htlc_shrincs,
 		);
 
-		let mut timeout = Vec::with_capacity(320);
+		let mut timeout = Vec::with_capacity(328);
 		append_multisig2_leaf(
 			&mut timeout,
 			mode,
@@ -905,6 +937,7 @@ pub fn build_offered_htlc_tree(
 			remote_htlc_secp,
 			remote_htlc_p521,
 			remote_htlc_shrincs,
+			Some(MAX_PRE_SIGNED_HTLC_SHRINCS_SIG_SIZE),
 		);
 
 		let revoke = build_revoke_script_leaf(
@@ -962,11 +995,15 @@ pub fn build_received_htlc_tree(
 			remote_htlc_secp,
 			remote_htlc_p521,
 			remote_htlc_shrincs,
+			Some(MAX_PRE_SIGNED_HTLC_SHRINCS_SIG_SIZE),
 		);
 
 		let mut timeout = Builder::new()
 			.push_int(cltv_expiry as i64)
 			.push_opcode(opcodes::OP_CLTV)
+			.push_opcode(opcodes::OP_DROP)
+			.push_int(1)
+			.push_opcode(opcodes::OP_CSV)
 			.push_opcode(opcodes::OP_DROP)
 			.into_script()
 			.into_bytes();
@@ -1626,6 +1663,53 @@ mod tests {
 			assert!(oh.emergency_success_leaf.is_some());
 			assert!(oh.emergency_timeout_leaf.is_some());
 			assert!(oh.emergency_revoke_leaf.is_some());
+			// Direct offered HTLC success leaves enforce `1 OP_CSV OP_DROP`.
+			let csv1_prefix = Builder::new()
+				.push_int(1)
+				.push_opcode(opcodes::OP_CSV)
+				.push_opcode(opcodes::OP_DROP)
+				.into_script()
+				.into_bytes();
+			assert!(oh.success_leaf.script.as_bytes().starts_with(&csv1_prefix));
+			assert!(oh
+				.emergency_success_leaf
+				.as_ref()
+				.unwrap()
+				.script
+				.as_bytes()
+				.starts_with(&csv1_prefix));
+			// Revocation leaves enforce `OP_SIZE 32 OP_EQUALVERIFY` before `OP_SHA256`.
+			let rev_size_prefix = Builder::new()
+				.push_opcode(opcodes::OP_SIZE)
+				.push_int(32)
+				.push_opcode(opcodes::OP_EQUALVERIFY)
+				.into_script()
+				.into_bytes();
+			assert!(tl.revoke_leaf.script.as_bytes().starts_with(&rev_size_prefix));
+			assert!(tl
+				.revoke_emergency_leaf
+				.as_ref()
+				.unwrap()
+				.script
+				.as_bytes()
+				.starts_with(&rev_size_prefix));
+			assert!(oh.revoke_leaf.script.as_bytes().starts_with(&rev_size_prefix));
+			// Pre-signed HTLC emergency leaves enforce `OP_SIZE 661 OP_LESSTHANOREQUAL OP_VERIFY`.
+			let size_bound_bytes = Builder::new()
+				.push_opcode(opcodes::OP_SIZE)
+				.push_int(MAX_PRE_SIGNED_HTLC_SHRINCS_SIG_SIZE as i64)
+				.push_opcode(opcodes::OP_LESSTHANOREQUAL)
+				.push_opcode(opcodes::OP_VERIFY)
+				.into_script()
+				.into_bytes();
+			assert!(oh
+				.emergency_timeout_leaf
+				.as_ref()
+				.unwrap()
+				.script
+				.as_bytes()
+				.windows(size_bound_bytes.len())
+				.any(|w| w == size_bound_bytes.as_slice()));
 
 			let rh = build_received_htlc_tree(
 				mode, &pay_hash, 500_000, &k_a, &s_a, &p_a, &k_b, &s_b, &p_b, &rev_hash, &k_rev,
@@ -1634,6 +1718,30 @@ mod tests {
 			assert!(rh.emergency_success_leaf.is_some());
 			assert!(rh.emergency_timeout_leaf.is_some());
 			assert!(rh.emergency_revoke_leaf.is_some());
+			// Direct received HTLC timeout leaves enforce `<cltv> OP_CLTV OP_DROP 1 OP_CSV OP_DROP`.
+			assert!(rh
+				.timeout_leaf
+				.script
+				.as_bytes()
+				.windows(csv1_prefix.len())
+				.any(|w| w == csv1_prefix.as_slice()));
+			assert!(rh
+				.emergency_timeout_leaf
+				.as_ref()
+				.unwrap()
+				.script
+				.as_bytes()
+				.windows(csv1_prefix.len())
+				.any(|w| w == csv1_prefix.as_slice()));
+			assert!(rh
+				.emergency_success_leaf
+				.as_ref()
+				.unwrap()
+				.script
+				.as_bytes()
+				.windows(size_bound_bytes.len())
+				.any(|w| w == size_bound_bytes.as_slice()));
+			assert!(rh.revoke_leaf.script.as_bytes().starts_with(&rev_size_prefix));
 		}
 	}
 

@@ -659,6 +659,7 @@ pub struct InMemoryPqChannelSigner {
 	payment: RoleKeypair,
 	revocation: RoleKeypair,
 	pubkeys: PqChannelPublicKeys,
+	funding_gen_commit_base: Mutex<Option<u64>>,
 	per_commit_htlc_cache: Mutex<Vec<((u64, bool), CachedSigner)>>,
 	pending_musig2: Mutex<HashMap<u64, PendingDualLeafMusig2>>,
 	next_musig2_handle: AtomicU64,
@@ -750,6 +751,7 @@ impl InMemoryPqChannelSigner {
 			payment,
 			revocation,
 			pubkeys,
+			funding_gen_commit_base: Mutex::new(if funding_gen == 0 { Some(0) } else { None }),
 			per_commit_htlc_cache: Mutex::new(Vec::new()),
 			pending_musig2: Mutex::new(new_hash_map()),
 			next_musig2_handle: AtomicU64::new(1),
@@ -881,14 +883,22 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 	fn sign_commitment_funding_shrincs(
 		&self, commitment_number: u64, sighash_shrincs: &[u8; 32], force_stateless: bool,
 	) -> Result<Vec<u8>, ()> {
-		let ctr = if force_stateless || commitment_number >= self.funding_commit_capacity {
+		let ctr = if force_stateless {
 			None
 		} else {
-			self.counter_store.reserve_leaf(
-				&self.funding.shrincs_pk,
-				commitment_number,
-				self.funding_commit_capacity,
-			)?
+			let mut base_guard = self.funding_gen_commit_base.lock().unwrap();
+			let base = *base_guard.get_or_insert(commitment_number);
+			drop(base_guard);
+			let local_idx = commitment_number.checked_sub(base).ok_or(())?;
+			if local_idx >= self.funding_commit_capacity {
+				None
+			} else {
+				self.counter_store.reserve_leaf(
+					&self.funding.shrincs_pk,
+					local_idx,
+					self.funding_commit_capacity,
+				)?
+			}
 		};
 		self.funding
 			.shrincs
@@ -1159,6 +1169,7 @@ impl PqChannelSigner for InMemoryPqChannelSigner {
 		self.pubkeys.funding_gen = new_funding_gen;
 		self.pubkeys.funding_shrincs_depth = self.funding_depth;
 		self.funding = new_funding;
+		*self.funding_gen_commit_base.lock().unwrap() = None;
 		self.pending_musig2.lock().unwrap().clear();
 		Ok(self.pubkeys.clone())
 	}
@@ -1284,6 +1295,61 @@ mod tests {
 			.sign_p2mr_emergency_input(PqRole::Funding, &sh_secp, &sh_p521, &sh_shrincs, false)
 			.unwrap();
 		assert!(restored_sig.is_stateless());
+	}
+
+	#[test]
+	fn post_splice_commitment_funding_uses_fresh_stateful_leaves() {
+		let store = Arc::new(InMemoryShrincsCounterStore::new());
+		// Depth 2 = 4 commitment leaves per generation.
+		let mut signer = InMemoryPqChannelSigner::new_with_depth(
+			[0x51u8; 32],
+			PqChannelMode::HashstoneTree,
+			2,
+			0,
+			store,
+		)
+		.unwrap();
+		assert_eq!(signer.funding_remaining(), Some(4));
+
+		let sh = [0x99u8; 32];
+		// Consume all 4 stateful leaves on generation 0 (commitments 0..=3).
+		for c in 0u64..4 {
+			let sig = signer.sign_commitment_funding_shrincs(c, &sh, false).unwrap();
+			assert!(
+				sig.len() < SHRINCS_STATELESS_SIG_SIZE,
+				"gen 0 commit {} must be stateful",
+				c
+			);
+			assert!(verify_shrincs_signature(&signer.pubkeys().funding_shrincs, &sh, &sig));
+		}
+		assert_eq!(signer.funding_remaining(), Some(0));
+		// Commitment 4 without splicing falls back gracefully to stateless.
+		let overflow_sig = signer.sign_commitment_funding_shrincs(4, &sh, false).unwrap();
+		assert_eq!(overflow_sig.len(), SHRINCS_STATELESS_SIG_SIZE);
+
+		// Splice to generation 1: commitments 4..=7 must use fresh stateful leaves 0..=3!
+		let rotated = signer.rotate_funding_gen(1).unwrap();
+		assert_eq!(rotated.funding_gen, 1);
+		assert_eq!(signer.funding_remaining(), Some(4));
+
+		for c in 4u64..8 {
+			let sig = signer.sign_commitment_funding_shrincs(c, &sh, false).unwrap();
+			assert!(
+				sig.len() < SHRINCS_STATELESS_SIG_SIZE,
+				"gen 1 commit {} must be stateful (got {} B)",
+				c,
+				sig.len()
+			);
+			assert!(verify_shrincs_signature(&rotated.funding_shrincs, &sh, &sig));
+		}
+		assert_eq!(signer.funding_remaining(), Some(0));
+		// Re-signing a prior commit in gen 1 is rejected (prevents WOTS+ reuse).
+		assert!(signer.sign_commitment_funding_shrincs(5, &sh, false).is_err());
+		// Regressing below the generation's base commit number is rejected.
+		assert!(signer.sign_commitment_funding_shrincs(3, &sh, false).is_err());
+		// Exhausting gen 1 without another splice falls back to stateless.
+		let gen1_overflow = signer.sign_commitment_funding_shrincs(8, &sh, false).unwrap();
+		assert_eq!(gen1_overflow.len(), SHRINCS_STATELESS_SIG_SIZE);
 	}
 
 	#[test]
