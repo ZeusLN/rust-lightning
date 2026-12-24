@@ -36,6 +36,8 @@ pub mod pq_musig2;
 pub mod pq_onion;
 #[cfg(feature = "pq_p2p")]
 pub mod pq_transport;
+#[cfg(all(test, feature = "pq_p2p"))]
+mod pq_interop_vectors;
 pub mod script;
 pub mod types;
 

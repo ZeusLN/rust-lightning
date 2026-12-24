@@ -1342,6 +1342,9 @@ pub struct PeerManager<
 
 	#[cfg(feature = "pq_p2p")]
 	pq_transport_keypair: FairRwLock<Option<crate::ln::pq_transport::PqTransportKeypair>>,
+	#[cfg(feature = "pq_p2p")]
+	pq_transport_id_to_node_id:
+		FairRwLock<HashMap<[u8; crate::ln::pq_transport::TRANSPORT_ID_LEN], PublicKey>>,
 
 	logger: L,
 	secp_ctx: Secp256k1<secp256k1::SignOnly>,
@@ -1563,12 +1566,14 @@ impl<
 			node_signer,
 			#[cfg(feature = "pq_p2p")]
 			pq_transport_keypair: FairRwLock::new(None),
+			#[cfg(feature = "pq_p2p")]
+			pq_transport_id_to_node_id: FairRwLock::new(new_hash_map()),
 			secp_ctx,
 		}
 	}
 
-	/// Configures or clears this node's static ML-KEM-768 transport keypair for hybrid
-	/// post-quantum BOLT 8 (`0x01`) inbound handshakes and `option_pq_transport_mlkem` /
+	/// Configures or clears this node's static hybrid `ML-KEM-768 + P521packed` transport keypair
+	/// for `#3921` post-quantum BOLT 8 (`0x01`) handshakes and `option_pq_transport_mlkem` /
 	/// `option_pq_onion_mlkem` feature advertisement.
 	///
 	/// Inbound connections on the same TCP port automatically dispatch classical (`0x00`) and
@@ -1580,7 +1585,31 @@ impl<
 		*self.pq_transport_keypair.write().unwrap() = keypair;
 	}
 
-	/// Returns this node's configured 1,184-byte static ML-KEM-768 encapsulation key, if enabled.
+	/// Registers a peer's 32-byte `#3921` `transport_id` -> classical Lightning `node_id` mapping
+	/// so inbound PQ BOLT 8 connections resolve to the peer's authenticated `node_id` once the
+	/// initiator's first transport message header decrypts.
+	#[cfg(feature = "pq_p2p")]
+	pub fn register_pq_peer_transport_id(
+		&self, transport_id: [u8; crate::ln::pq_transport::TRANSPORT_ID_LEN], node_id: PublicKey,
+	) {
+		self.pq_transport_id_to_node_id.write().unwrap().insert(transport_id, node_id);
+	}
+
+	/// Returns this node's 1,250-byte static `ML-KEM-768 + P521packed` transport public key.
+	#[cfg(feature = "pq_p2p")]
+	pub fn pq_transport_public_key(
+		&self,
+	) -> Option<[u8; crate::ln::pq_transport::HYBRID_TRANSPORT_PK_LEN]> {
+		self.pq_transport_keypair.read().unwrap().as_ref().map(|kp| kp.public_key_bytes())
+	}
+
+	/// Returns this node's 32-byte `#3921` `transport_id` tagged hash, if PQ transport is enabled.
+	#[cfg(feature = "pq_p2p")]
+	pub fn pq_transport_id(&self) -> Option<[u8; crate::ln::pq_transport::TRANSPORT_ID_LEN]> {
+		self.pq_transport_keypair.read().unwrap().as_ref().map(|kp| kp.transport_id())
+	}
+
+	/// Returns this node's configured 1,184-byte static ML-KEM-768 encapsulation key half, if enabled.
 	#[cfg(feature = "pq_p2p")]
 	pub fn pq_transport_encapsulation_key(
 		&self,
@@ -1589,7 +1618,7 @@ impl<
 			.read()
 			.unwrap()
 			.as_ref()
-			.map(|kp| kp.encapsulation_key_bytes())
+			.map(|kp| kp.mlkem_encapsulation_key_bytes())
 	}
 
 	/// Returns `Some(true)` if the connected peer negotiated hybrid PQNoise (`0x01`) transport,
@@ -1672,6 +1701,33 @@ impl<
 		let counter = self.peer_counter.next();
 		ephemeral_hash.input(&counter.to_le_bytes());
 		Sha256::from_engine(ephemeral_hash).to_byte_array()
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	fn expand_pq_seed<const N: usize>(&self, domain: &[u8]) -> [u8; N] {
+		use sha3::digest::{ExtendableOutput, Update, XofReader};
+		let mut xof = sha3::Shake256::default();
+		xof.update(domain);
+		xof.update(&self.get_ephemeral_bytes());
+		let mut out = [0u8; N];
+		xof.finalize_xof().read(&mut out);
+		out
+	}
+
+	#[cfg(feature = "pq_p2p")]
+	fn resolve_pq_transport_id_to_node_id(
+		&self, transport_id: &[u8; crate::ln::pq_transport::TRANSPORT_ID_LEN],
+	) -> PublicKey {
+		if let Some(node_id) = self.pq_transport_id_to_node_id.read().unwrap().get(transport_id) {
+			return *node_id;
+		}
+		// Unannounced peer fallback: derive a deterministic valid secp256k1 pubkey from transport_id.
+		let mut eng = Sha256::engine();
+		eng.input(b"lightning/pq-unannounced-node-id");
+		eng.input(transport_id);
+		let hash = Sha256::from_engine(eng).to_byte_array();
+		let sk = SecretKey::from_slice(&hash).expect("SHA-256 output is a valid secp256k1 scalar");
+		PublicKey::from_secret_key(&self.secp_ctx, &sk)
 	}
 
 	fn init_features(&self, their_node_id: PublicKey) -> InitFeatures {
@@ -1757,28 +1813,31 @@ impl<
 		}
 	}
 
-	/// Indicates a new outbound connection using hybrid secp256k1 + ML-KEM-768 BOLT 8 (`0x01`)
-	/// transport to a peer whose validated 1,184-byte static ML-KEM-768 encapsulation key is
-	/// `their_mlkem_ek`.
+	/// Indicates a new outbound connection using `#3921` hybrid `ML-KEM-768 + P521packed`
+	/// BOLT 8 (`0x01`, `X1X1psk0+mlkem`) transport to a peer identified by `their_transport_id`
+	/// (`H_tag("lightning/transport_id", their_static_pk)`).
 	///
-	/// Returns the 2,322-byte hybrid PQ Act 1 payload to write to the socket immediately.
+	/// Returns the 1,283-byte hybrid PQ Act 1 payload to write to the socket immediately.
 	#[cfg(feature = "pq_p2p")]
 	pub fn new_outbound_connection_pq(
 		&self, their_node_id: PublicKey,
-		their_mlkem_ek: [u8; crate::ln::pq_transport::MLKEM768_EK_LEN], descriptor: Descriptor,
+		their_transport_id: [u8; crate::ln::pq_transport::TRANSPORT_ID_LEN], descriptor: Descriptor,
 		remote_network_address: Option<SocketAddress>,
 	) -> Result<Vec<u8>, PeerHandleError> {
-		let mut peer_encryptor = PeerChannelEncryptor::new_outbound_pq(
-			their_node_id,
-			their_mlkem_ek,
-			self.get_ephemeral_key(),
-		)
-		.map_err(|_| PeerHandleError {})?;
-		let encaps_seed = self.get_ephemeral_bytes();
-		let eph_kem_d = self.get_ephemeral_bytes();
-		let eph_kem_z = self.get_ephemeral_bytes();
+		let our_static = self
+			.pq_transport_keypair
+			.read()
+			.unwrap()
+			.clone()
+			.ok_or(PeerHandleError {})?;
+		let mut peer_encryptor =
+			PeerChannelEncryptor::new_outbound_pq(their_node_id, our_static, their_transport_id)
+				.map_err(|_| PeerHandleError {})?;
+		let nonce_r: [u8; 16] = self.expand_pq_seed(b"pq-bolt8-act1-r");
+		let eph_key_seed: [u8; crate::ln::pq_transport::HYBRID_TRANSPORT_KEY_SEED_LEN] =
+			self.expand_pq_seed(b"pq-bolt8-act1-eph");
 		let res = peer_encryptor
-			.get_pq_act_one(&encaps_seed, eph_kem_d, eph_kem_z)
+			.get_pq_act_one(nonce_r, &eph_key_seed)
 			.map_err(|_| PeerHandleError {})?;
 		let pending_read_buffer = vec![0; crate::ln::pq_transport::PQ_ACT_TWO_LEN];
 
@@ -2161,7 +2220,16 @@ impl<
 				log_trace!(logger, "Enqueueing message {:?}", message);
 			}
 		} else {
-			debug_assert!(false, "node_id should be set by the time we send a message");
+			#[cfg(feature = "pq_p2p")]
+			let allowed_pre_auth_init =
+				matches!(message, Message::Init(_)) && peer.channel_encryptor.is_pq_transport();
+			#[cfg(not(feature = "pq_p2p"))]
+			let allowed_pre_auth_init = false;
+			if allowed_pre_auth_init {
+				log_trace!(logger, "Enqueueing pre-auth PQ Act 4 Init message {:?}", message);
+			} else {
+				debug_assert!(false, "node_id should be set by the time we send a message");
+			}
 		}
 		peer.msgs_sent_since_pong += 1;
 		let msg_ty = message.type_id();
@@ -2337,10 +2405,10 @@ impl<
 									== crate::ln::pq_transport::HANDSHAKE_VERSION_PQ_MLKEM768
 							{
 								let pq_kp = self.pq_transport_keypair.read().unwrap().clone();
-								if let Some(our_mlkem) = pq_kp {
+								if let Some(our_static) = pq_kp {
 									let res = peer
 										.channel_encryptor
-										.upgrade_inbound_to_pq(&self.node_signer, our_mlkem);
+										.upgrade_inbound_to_pq(our_static);
 									try_potential_handleerror!(peer, res);
 									peer.pending_read_buffer
 										.resize(crate::ln::pq_transport::PQ_ACT_ONE_LEN, 0);
@@ -2350,12 +2418,11 @@ impl<
 							}
 							#[cfg(feature = "pq_p2p")]
 							if peer.channel_encryptor.is_pq_in_progress() {
-								let eph_encaps_seed = self.get_ephemeral_bytes();
-								let res = peer.channel_encryptor.process_pq_act_one_with_keys(
+								let act2_seed: [u8; crate::ln::pq_transport::HYBRID_TRANSPORT_ENCAPS_SEED_LEN] =
+									self.expand_pq_seed(b"pq-bolt8-act2-encaps");
+								let res = peer.channel_encryptor.process_pq_act_one(
 									&peer.pending_read_buffer[..],
-									&self.node_signer,
-									self.get_ephemeral_key(),
-									&eph_encaps_seed,
+									&act2_seed,
 								);
 								let act_two = try_potential_handleerror!(peer, res);
 								peer.pending_outbound_buffer.push_back(act_two);
@@ -2387,69 +2454,148 @@ impl<
 						},
 						NextNoiseStep::ActTwo => {
 							#[cfg(feature = "pq_p2p")]
-							let (act_three, their_node_id) =
-								if peer.channel_encryptor.is_pq_in_progress() {
-									let res = peer.channel_encryptor.process_pq_act_two(
-										&peer.pending_read_buffer[..],
-										&self.node_signer,
-									);
-									try_potential_handleerror!(peer, res)
-								} else {
-									let res = peer.channel_encryptor.process_act_two(
-										&peer.pending_read_buffer[..],
-										&self.node_signer,
-									);
-									let (act_three, node_id) =
-										try_potential_handleerror!(peer, res);
-									(act_three.to_vec(), node_id)
-								};
-							#[cfg(not(feature = "pq_p2p"))]
-							let (act_three, their_node_id) = {
+							if peer.channel_encryptor.is_pq_in_progress() {
+								let act3_seed: [u8; crate::ln::pq_transport::HYBRID_TRANSPORT_ENCAPS_SEED_LEN] =
+									self.expand_pq_seed(b"pq-bolt8-act3-encaps");
+								let res = peer.channel_encryptor.process_pq_act_two(
+									&peer.pending_read_buffer[..],
+									&act3_seed,
+								);
+								let act_three = try_potential_handleerror!(peer, res);
+								peer.pending_outbound_buffer.push_back(act_three);
+								peer.pending_read_buffer =
+									vec![0; crate::ln::pq_transport::PQ_ACT_FOUR_LEN];
+							} else {
 								let res = peer.channel_encryptor.process_act_two(
 									&peer.pending_read_buffer[..],
 									&self.node_signer,
 								);
-								let (act_three, node_id) = try_potential_handleerror!(peer, res);
-								(act_three.to_vec(), node_id)
-							};
-							peer.pending_outbound_buffer.push_back(act_three);
-							peer.pending_read_buffer = [0; 18].to_vec(); // Message length header is 18 bytes
-							peer.pending_read_is_header = true;
+								let (act_three, their_node_id) =
+									try_potential_handleerror!(peer, res);
+								peer.pending_outbound_buffer.push_back(act_three.to_vec());
+								peer.pending_read_buffer = [0; 18].to_vec();
+								peer.pending_read_is_header = true;
 
-							peer.set_their_node_id(their_node_id);
-							insert_node_id!();
-							let features = self.init_features(their_node_id);
-							let networks = self.message_handler.chan_handler.get_chain_hashes();
-							let resp = msgs::Init {
-								features,
-								networks,
-								remote_network_address: filter_addresses(
-									peer.their_socket_address.clone(),
-								),
-							};
-							let msg = Message::Init(resp);
-							self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;
+								peer.set_their_node_id(their_node_id);
+								insert_node_id!();
+								let features = self.init_features(their_node_id);
+								let networks = self.message_handler.chan_handler.get_chain_hashes();
+								let resp = msgs::Init {
+									features,
+									networks,
+									remote_network_address: filter_addresses(
+										peer.their_socket_address.clone(),
+									),
+								};
+								let msg = Message::Init(resp);
+								self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;
+							}
+							#[cfg(not(feature = "pq_p2p"))]
+							{
+								let res = peer.channel_encryptor.process_act_two(
+									&peer.pending_read_buffer[..],
+									&self.node_signer,
+								);
+								let (act_three, their_node_id) =
+									try_potential_handleerror!(peer, res);
+								peer.pending_outbound_buffer.push_back(act_three.to_vec());
+								peer.pending_read_buffer = [0; 18].to_vec(); // Message length header is 18 bytes
+								peer.pending_read_is_header = true;
+
+								peer.set_their_node_id(their_node_id);
+								insert_node_id!();
+								let features = self.init_features(their_node_id);
+								let networks = self.message_handler.chan_handler.get_chain_hashes();
+								let resp = msgs::Init {
+									features,
+									networks,
+									remote_network_address: filter_addresses(
+										peer.their_socket_address.clone(),
+									),
+								};
+								let msg = Message::Init(resp);
+								self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;
+							}
 						},
 						NextNoiseStep::ActThree => {
 							#[cfg(feature = "pq_p2p")]
-							let their_node_id = if peer.channel_encryptor.is_pq_in_progress() {
-								let res = peer
-									.channel_encryptor
-									.process_pq_act_three(&peer.pending_read_buffer[..]);
-								try_potential_handleerror!(peer, res)
+							if peer.channel_encryptor.is_pq_in_progress() {
+								let act4_seed: [u8; crate::ln::pq_transport::HYBRID_TRANSPORT_ENCAPS_SEED_LEN] =
+									self.expand_pq_seed(b"pq-bolt8-act4-encaps");
+								let res = peer.channel_encryptor.process_pq_act_three(
+									&peer.pending_read_buffer[..],
+									&act4_seed,
+								);
+								let (act_four, claimed_tid) =
+									try_potential_handleerror!(peer, res);
+								peer.pending_outbound_buffer.push_back(act_four);
+								peer.pending_read_buffer = [0; 18].to_vec();
+								peer.pending_read_is_header = true;
+								// Per #3921: MAY send `init` in the same flight as Act 4,
+								// MUST NOT associate peer identity until first transport header decrypts.
+								let claimed_node_id =
+									self.resolve_pq_transport_id_to_node_id(&claimed_tid);
+								let features = self.init_features(claimed_node_id);
+								let networks = self.message_handler.chan_handler.get_chain_hashes();
+								let resp = msgs::Init {
+									features,
+									networks,
+									remote_network_address: filter_addresses(
+										peer.their_socket_address.clone(),
+									),
+								};
+								let msg = Message::Init(resp);
+								self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;
 							} else {
 								let res = peer
 									.channel_encryptor
 									.process_act_three(&peer.pending_read_buffer[..]);
-								try_potential_handleerror!(peer, res)
-							};
+								let their_node_id = try_potential_handleerror!(peer, res);
+								peer.pending_read_buffer = [0; 18].to_vec();
+								peer.pending_read_is_header = true;
+								peer.set_their_node_id(their_node_id);
+								insert_node_id!();
+								let features = self.init_features(their_node_id);
+								let networks = self.message_handler.chan_handler.get_chain_hashes();
+								let resp = msgs::Init {
+									features,
+									networks,
+									remote_network_address: filter_addresses(
+										peer.their_socket_address.clone(),
+									),
+								};
+								let msg = Message::Init(resp);
+								self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;
+							}
 							#[cfg(not(feature = "pq_p2p"))]
-							let their_node_id = {
+							{
 								let res = peer
 									.channel_encryptor
 									.process_act_three(&peer.pending_read_buffer[..]);
-								try_potential_handleerror!(peer, res)
-							};
+								let their_node_id = try_potential_handleerror!(peer, res);
+								peer.pending_read_buffer = [0; 18].to_vec(); // Message length header is 18 bytes
+								peer.pending_read_is_header = true;
+								peer.set_their_node_id(their_node_id);
+								insert_node_id!();
+								let features = self.init_features(their_node_id);
+								let networks = self.message_handler.chan_handler.get_chain_hashes();
+								let resp = msgs::Init {
+									features,
+									networks,
+									remote_network_address: filter_addresses(
+										peer.their_socket_address.clone(),
+									),
+								};
+								let msg = Message::Init(resp);
+								self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;
+							}
+						},
+						#[cfg(feature = "pq_p2p")]
+						NextNoiseStep::ActFour => {
+							let res = peer
+								.channel_encryptor
+								.process_pq_act_four(&peer.pending_read_buffer[..]);
+							let their_node_id = try_potential_handleerror!(peer, res);
 							peer.pending_read_buffer = [0; 18].to_vec(); // Message length header is 18 bytes
 							peer.pending_read_is_header = true;
 							peer.set_their_node_id(their_node_id);
@@ -2472,6 +2618,16 @@ impl<
 									.channel_encryptor
 									.decrypt_length_header(&peer.pending_read_buffer[..]);
 								let msg_len = try_potential_handleerror!(peer, res);
+								#[cfg(feature = "pq_p2p")]
+								if let Some(authed_tid) =
+									peer.channel_encryptor.take_pending_inbound_pq_auth_tid()
+								{
+									// Per #3921: initiator is now authenticated!
+									let their_node_id =
+										self.resolve_pq_transport_id_to_node_id(&authed_tid);
+									peer.set_their_node_id(their_node_id);
+									insert_node_id!();
+								}
 								if peer.pending_read_buffer.capacity() > 8192 {
 									peer.pending_read_buffer = Vec::new();
 								}

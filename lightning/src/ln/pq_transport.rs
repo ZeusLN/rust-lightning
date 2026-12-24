@@ -7,30 +7,33 @@
 // You may not use this file except in accordance with one or both of these
 // licenses.
 
-//! Experimental Milestone M4 hybrid post-quantum BOLT 8 P2P transport
-//! (`Noise_XK_secp256k1+MLKEM768_ChaChaPoly_SHA256`) and `node_announcement`
-//! ML-KEM-768 TLV codec.
+//! Hybrid post-quantum BOLT 8 P2P transport interoperable with Delving Bitcoin #3921
+//! (`Roasbeef/pq-bolt-noise`, `Noise_X1X1psk0+mlkem_MLKEM768+P521packed_ChaChaPoly_SHA256`).
 //!
-//! Combines classical secp256k1 ECDH with FIPS 203 ML-KEM-768 in both the
-//! static (`es`) and ephemeral (`ee`) key-agreement phases via an
-//! IND-CCA2-preserving domain-separated combiner, protecting Lightning P2P
-//! links against Harvest-Now-Decrypt-Later (HNDL) adversaries while keeping
-//! post-handshake framing identical to standard BOLT 8.
+//! Implements the 4-act `X1X1psk0+mlkem` handshake over the mandatory
+//! `ML-KEM-768 + P521packed` hybrid KEM suite:
+//! - Initiator dials with only the responder's 32-byte BIP 340 tagged hash
+//!   `transport_id = H_tag("lightning/transport_id", responder_static_pk)` as `psk0`.
+//! - Preserves identity hiding (wrong `transport_id` fails Act 1 silently with no response).
+//! - Achieves mutual post-quantum authentication (responder authenticated after Act 4;
+//!   initiator authenticated on the responder's decryption of the first transport header).
+//! - Post-handshake framing and 1,000-nonce key rotation match standard BOLT 8.
 
 use crate::crypto::utils::hkdf_extract_expand_twice;
 use crate::ln::peer_channel_encryptor::LN_MAX_MSG_LEN;
 use crate::prelude::*;
-use crate::sign::{NodeSigner, Recipient};
 use crate::util::ser::{BigSize, Readable, Writeable};
 
 use bitcoin::hashes::hmac::{Hmac, HmacEngine};
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::{Hash, HashEngine};
-use bitcoin::secp256k1::ecdh::SharedSecret;
-use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use chacha20_poly1305::{ChaCha20Poly1305, Key, Nonce};
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
+use p521::elliptic_curve::sec1::ToSec1Point;
+use p521::{ProjectivePoint as P521Point, Scalar as P521Scalar};
+use sha3::digest::{ExtendableOutput, Update, XofReader};
+use sha3::Shake256;
 
 /// ML-KEM-768 encapsulation (public) key byte length (FIPS 203 Table 3).
 pub const MLKEM768_EK_LEN: usize = ml_kem_768::EK_LEN; // 1184
@@ -39,33 +42,56 @@ pub const MLKEM768_CT_LEN: usize = ml_kem_768::CT_LEN; // 1088
 /// ML-KEM-768 shared secret byte length.
 pub const MLKEM768_SS_LEN: usize = 32;
 
+/// Packed NIST P-521 point encoding length (`libp521` `P521packed`: high bit = y parity,
+/// 6 zero bits, low 521 bits = big-endian x coordinate).
+pub const P521_PACKED_LEN: usize = 66;
+/// Raw P-521 scalar byte length (top 7 bits of byte 0 cleared).
+pub const P521_SCALAR_LEN: usize = 66;
+
+/// Byte length of a `ML-KEM-768+P521packed` hybrid public key (`1,184 + 66 = 1,250`).
+pub const HYBRID_TRANSPORT_PK_LEN: usize = MLKEM768_EK_LEN + P521_PACKED_LEN; // 1250
+/// Byte length of a `ML-KEM-768+P521packed` hybrid ciphertext (`1,088 + 66 = 1,154`).
+pub const HYBRID_TRANSPORT_CT_LEN: usize = MLKEM768_CT_LEN + P521_PACKED_LEN; // 1154
+/// Byte length of a `ML-KEM-768+P521packed` hybrid shared secret (`32 + 66 = 98`).
+pub const HYBRID_TRANSPORT_SS_LEN: usize = MLKEM768_SS_LEN + P521_PACKED_LEN; // 98
+/// Deterministic keygen seed length for `ML-KEM-768+P521packed` (`d(32) || z(32) || p521_sk(66)`).
+pub const HYBRID_TRANSPORT_KEY_SEED_LEN: usize = 64 + P521_SCALAR_LEN; // 130
+/// Deterministic encapsulation seed length for `ML-KEM-768+P521packed` (`m(32) || p521_esk(66)`).
+pub const HYBRID_TRANSPORT_ENCAPS_SEED_LEN: usize = 32 + P521_SCALAR_LEN; // 98
+/// Byte length of a node's 32-byte `transport_id` tagged hash.
+pub const TRANSPORT_ID_LEN: usize = 32;
+
 /// Classical BOLT 8 Act 1/2/3 handshake version byte.
 pub const HANDSHAKE_VERSION_CLASSICAL: u8 = 0x00;
-/// Hybrid secp256k1 + ML-KEM-768 BOLT 8 handshake version byte.
+/// Hybrid `ML-KEM-768+P521packed` BOLT 8 handshake version byte (draft placeholder `0x01`).
 pub const HANDSHAKE_VERSION_PQ_MLKEM768: u8 = 0x01;
 
-/// Hybrid PQ Act 1 length: `version(1) || e_i(33) || ct_static(1088) || ek_ie(1184) || mac(16)`.
-pub const PQ_ACT_ONE_LEN: usize = 1 + 33 + MLKEM768_CT_LEN + MLKEM768_EK_LEN + 16; // 2322
-/// Hybrid PQ Act 2 length: `version(1) || e_r(33) || ct_eph(1088) || mac(16)`.
-pub const PQ_ACT_TWO_LEN: usize = 1 + 33 + MLKEM768_CT_LEN + 16; // 1138
-/// Hybrid PQ Act 3 length: `version(1) || enc_s_i(33 + 16) || mac(16)`.
-pub const PQ_ACT_THREE_LEN: usize = 1 + 33 + 16 + 16; // 66
+/// Hybrid PQ Act 1 length: `version(1) || r(16) || e.pub(1250) || c(16) = 1283`.
+pub const PQ_ACT_ONE_LEN: usize = 1 + 16 + HYBRID_TRANSPORT_PK_LEN + 16; // 1283
+/// Hybrid PQ Act 2 length: `version(1) || ct(1154) || c(1250 + 16) || t(16) = 2437`.
+pub const PQ_ACT_TWO_LEN: usize = 1 + HYBRID_TRANSPORT_CT_LEN + HYBRID_TRANSPORT_PK_LEN + 32; // 2437
+/// Hybrid PQ Act 3 length: `version(1) || c1(1154 + 16) || c2(1250 + 16) || t(16) = 2453`.
+pub const PQ_ACT_THREE_LEN: usize = 1 + HYBRID_TRANSPORT_CT_LEN + HYBRID_TRANSPORT_PK_LEN + 48; // 2453
+/// Hybrid PQ Act 4 length: `version(1) || c(1154 + 16) || t(16) = 1187`.
+pub const PQ_ACT_FOUR_LEN: usize = 1 + HYBRID_TRANSPORT_CT_LEN + 32; // 1187
 
 /// Experimental odd TLV type (`>= 65536`, BOLT 1 "it's ok to be odd") carrying
-/// a node's 1,184-byte static ML-KEM-768 encapsulation key inside
+/// a node's 1,250-byte static `ML-KEM-768+P521packed` transport public key inside
 /// `UnsignedNodeAnnouncement::excess_data`.
-pub const NODE_ANNOUNCEMENT_TLV_MLKEM768_PK: u64 = 65537;
+pub const NODE_ANNOUNCEMENT_TLV_PQ_TRANSPORT_PK: u64 = 65537;
+/// Backward-compatible alias for [`NODE_ANNOUNCEMENT_TLV_PQ_TRANSPORT_PK`].
+pub const NODE_ANNOUNCEMENT_TLV_MLKEM768_PK: u64 = NODE_ANNOUNCEMENT_TLV_PQ_TRANSPORT_PK;
 
-const PROTOCOL_NAME: &[u8] = b"Noise_XK_secp256k1+MLKEM768_ChaChaPoly_SHA256";
-const PROLOGUE: &[u8] = b"lightning-pq-v1";
-const COMBINER_DOMAIN_ES: &[u8] = b"lightning-pq-bolt8-es-v1";
-const COMBINER_DOMAIN_EE: &[u8] = b"lightning-pq-bolt8-ee-v1";
+/// Noise protocol name for the mandatory `#3921` suite.
+pub const PROTOCOL_NAME: &[u8] = b"Noise_X1X1psk0+mlkem_MLKEM768+P521packed_ChaChaPoly_SHA256";
+const PROLOGUE: &[u8] = b"lightning";
+const TRANSPORT_ID_TAG: &[u8] = b"lightning/transport_id";
 const KEY_ROTATION_INTERVAL: u64 = 1000;
 
 /// Error returned by hybrid PQ BOLT 8 handshake, framing, or TLV operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PqTransportError {
-	/// Peer did not advertise or support ML-KEM-768 transport under a strict policy.
+	/// Peer did not advertise or support PQ transport under a strict policy.
 	PeerMissingPqTransport,
 	/// Unsupported handshake version byte.
 	UnsupportedVersion(u8),
@@ -76,19 +102,19 @@ pub enum PqTransportError {
 		/// Actual byte length received.
 		got: usize,
 	},
-	/// Invalid handshake state transition.
+	/// Invalid handshake state transition or call after a terminal error.
 	InvalidState(&'static str),
-	/// Invalid secp256k1 public key bytes.
-	InvalidSecpKey,
+	/// Invalid P-521 scalar or `P521packed` point encoding.
+	InvalidP521Encoding,
 	/// Invalid ML-KEM-768 encapsulation key or ciphertext encoding.
 	InvalidMlKemEncoding,
-	/// Poly1305 authentication tag verification failed.
+	/// Poly1305 authentication tag verification or explicit decapsulation failed.
 	BadMac,
-	/// NodeSigner ECDH operation failed.
-	EcdhFailed,
+	/// Responder's Act 2 static public key did not hash to the expected `transport_id`.
+	TransportIdMismatch,
 	/// Encrypted Lightning message exceeds `LN_MAX_MSG_LEN`.
 	MessageTooLarge(usize),
-	/// Malformed `node_announcement` TLV stream or invalid ML-KEM-768 TLV payload.
+	/// Malformed `node_announcement` TLV stream or invalid PQ transport key TLV payload.
 	InvalidTlv(&'static str),
 }
 
@@ -97,16 +123,16 @@ pub enum PqTransportError {
 pub enum HandshakeVersion {
 	/// Classical BOLT 8 (`Noise_XK_secp256k1_ChaChaPoly_SHA256`, version `0x00`).
 	Classical,
-	/// Hybrid PQ BOLT 8 (`Noise_XK_secp256k1+MLKEM768_ChaChaPoly_SHA256`, version `0x01`).
+	/// Hybrid PQ BOLT 8 (`Noise_X1X1psk0+mlkem_MLKEM768+P521packed_ChaChaPoly_SHA256`, version `0x01`).
 	HybridMlKem768,
 }
 
 /// Operator policy for outbound BOLT 8 P2P transport negotiation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PqTransportPolicy {
-	/// Require hybrid ML-KEM-768 transport; refuse to connect to classical-only peers.
+	/// Require hybrid PQ BOLT 8 transport; refuse to connect to classical-only peers.
 	PqStrict,
-	/// Prefer hybrid ML-KEM-768 when the peer's ML-KEM key is known; optionally
+	/// Prefer hybrid PQ BOLT 8 when the peer's transport id / key is known; optionally
 	/// fall back to classical BOLT 8 when `allow_classical_fallback` is true.
 	PqPreferred {
 		/// When false, behaves like `PqStrict` (no silent downgrade).
@@ -123,20 +149,20 @@ impl Default for PqTransportPolicy {
 }
 
 /// Selects the outbound handshake version according to `policy` and whether
-/// the remote peer has a validated static ML-KEM-768 encapsulation key.
+/// the remote peer has a known PQ transport id / key.
 pub fn select_outbound_transport(
-	policy: PqTransportPolicy, peer_has_mlkem_key: bool,
+	policy: PqTransportPolicy, peer_has_pq_transport: bool,
 ) -> Result<HandshakeVersion, PqTransportError> {
 	match policy {
 		PqTransportPolicy::PqStrict => {
-			if peer_has_mlkem_key {
+			if peer_has_pq_transport {
 				Ok(HandshakeVersion::HybridMlKem768)
 			} else {
 				Err(PqTransportError::PeerMissingPqTransport)
 			}
 		},
 		PqTransportPolicy::PqPreferred { allow_classical_fallback } => {
-			if peer_has_mlkem_key {
+			if peer_has_pq_transport {
 				Ok(HandshakeVersion::HybridMlKem768)
 			} else if allow_classical_fallback {
 				Ok(HandshakeVersion::Classical)
@@ -160,51 +186,154 @@ pub fn detect_inbound_handshake_version(
 	}
 }
 
-/// Static ML-KEM-768 keypair used for hybrid BOLT 8 P2P transport and BOLT 4
-/// PQ onion decapsulation.
+/// Computes the 32-byte BIP 340 tagged hash `transport_id` of a static PQ transport public key:
+/// `SHA256(SHA256("lightning/transport_id") || SHA256("lightning/transport_id") || pk)`.
+pub fn transport_id_from_pubkey(pk: &[u8]) -> [u8; TRANSPORT_ID_LEN] {
+	let tag_hash = Sha256::hash(TRANSPORT_ID_TAG).to_byte_array();
+	let mut eng = Sha256::engine();
+	eng.input(&tag_hash);
+	eng.input(&tag_hash);
+	eng.input(pk);
+	Sha256::from_engine(eng).to_byte_array()
+}
+
+pub(crate) fn p521_scalar_from_seed(seed: &[u8; P521_SCALAR_LEN]) -> Result<P521Scalar, PqTransportError> {
+	let mut masked = *seed;
+	masked[0] &= 0x01;
+	let scalar_opt = P521Scalar::from_bytes(&masked.into());
+	if !bool::from(scalar_opt.is_some()) {
+		return Err(PqTransportError::InvalidP521Encoding);
+	}
+	let scalar = scalar_opt.unwrap();
+	if scalar == P521Scalar::ZERO {
+		return Err(PqTransportError::InvalidP521Encoding);
+	}
+	Ok(scalar)
+}
+
+pub(crate) fn p521_point_from_packed(packed: &[u8; P521_PACKED_LEN]) -> Result<P521Point, PqTransportError> {
+	// Bits 6..1 of byte 0 MUST be zero per libp521 / #3921 P521packed.
+	if (packed[0] & 0x7e) != 0 {
+		return Err(PqTransportError::InvalidP521Encoding);
+	}
+	let mut sec1 = [0u8; 67];
+	sec1[0] = if (packed[0] & 0x80) != 0 { 0x03 } else { 0x02 };
+	sec1[1..67].copy_from_slice(packed);
+	sec1[1] &= 0x01;
+	let pk = p521::PublicKey::from_sec1_bytes(&sec1)
+		.map_err(|_| PqTransportError::InvalidP521Encoding)?;
+	Ok(pk.to_projective())
+}
+
+pub(crate) fn p521_packed_from_point(point: P521Point) -> Result<[u8; P521_PACKED_LEN], PqTransportError> {
+	let affine = point.to_affine();
+	let pk = p521::PublicKey::from_affine(affine)
+		.map_err(|_| PqTransportError::InvalidP521Encoding)?;
+	let sec1 = pk.to_sec1_point(true);
+	let bytes = sec1.as_bytes();
+	if bytes.len() != 67 || (bytes[0] != 0x02 && bytes[0] != 0x03) {
+		return Err(PqTransportError::InvalidP521Encoding);
+	}
+	let mut out = [0u8; P521_PACKED_LEN];
+	out.copy_from_slice(&bytes[1..67]);
+	if bytes[0] == 0x03 {
+		out[0] |= 0x80;
+	}
+	Ok(out)
+}
+
+/// Static hybrid `ML-KEM-768 + P521packed` keypair used exclusively for BOLT 8 P2P transport
+/// (kept strictly separate from BOLT 4 PQ Sphinx onion keys per `#3921` ADR-004).
 #[derive(Clone)]
 pub struct PqTransportKeypair {
-	ek: ml_kem_768::EncapsKey,
-	dk: ml_kem_768::DecapsKey,
+	mlkem_ek: ml_kem_768::EncapsKey,
+	mlkem_dk: ml_kem_768::DecapsKey,
+	p521_sk: P521Scalar,
+	p521_pk: [u8; P521_PACKED_LEN],
 }
 
 impl PqTransportKeypair {
-	/// Deterministically derives an ML-KEM-768 keypair from a 32-byte secret
-	/// seed (for example, a domain-separated derivation from the node seed) so
-	/// the node's static ML-KEM encapsulation key is reproducible across
-	/// restores without separate keyfile backups.
+	/// Deterministically derives a `ML-KEM-768 + P521packed` transport keypair from a
+	/// 32-byte secret seed via domain-separated SHAKE-256 so the node's static transport
+	/// key and `transport_id` are reproducible across restores.
 	pub fn derive_from_seed(seed: &[u8; 32]) -> Self {
-		let mut d_eng = Sha256::engine();
-		d_eng.input(b"lightning-pq-mlkem768-keygen-d-v1");
-		d_eng.input(seed);
-		let d = Sha256::from_engine(d_eng).to_byte_array();
-
-		let mut z_eng = Sha256::engine();
-		z_eng.input(b"lightning-pq-mlkem768-keygen-z-v1");
-		z_eng.input(seed);
-		let z = Sha256::from_engine(z_eng).to_byte_array();
-
-		let (ek, dk) = ml_kem_768::KG::keygen_from_seed(d, z);
-		Self { ek, dk }
+		let mut counter = 0u32;
+		loop {
+			let mut xof = Shake256::default();
+			xof.update(b"lightning-pq-bolt8-mlkem768-p521packed-v1");
+			xof.update(&counter.to_be_bytes());
+			xof.update(seed);
+			let mut raw = [0u8; HYBRID_TRANSPORT_KEY_SEED_LEN];
+			xof.finalize_xof().read(&mut raw);
+			if let Ok(kp) = Self::from_key_seed(&raw) {
+				return kp;
+			}
+			counter = counter.wrapping_add(1);
+		}
 	}
 
-	/// Constructs a keypair directly from fresh `(d, z)` 32-byte FIPS 203 seeds.
-	pub fn from_keygen_seeds(d: [u8; 32], z: [u8; 32]) -> Self {
-		let (ek, dk) = ml_kem_768::KG::keygen_from_seed(d, z);
-		Self { ek, dk }
+	/// Constructs a `ML-KEM-768 + P521packed` keypair directly from a 130-byte seed
+	/// (`d(32) || z(32) || p521_sk(66)`), matching `Roasbeef/pq-bolt-noise` `DeriveKeyPair`.
+	pub fn from_key_seed(seed: &[u8; HYBRID_TRANSPORT_KEY_SEED_LEN]) -> Result<Self, PqTransportError> {
+		let d: [u8; 32] = seed[0..32].try_into().expect("slice length checked");
+		let z: [u8; 32] = seed[32..64].try_into().expect("slice length checked");
+		let p521_seed: [u8; P521_SCALAR_LEN] = seed[64..130].try_into().expect("slice length checked");
+
+		let p521_sk = p521_scalar_from_seed(&p521_seed)?;
+		let p521_pk = p521_packed_from_point(P521Point::GENERATOR * p521_sk)?;
+		let (mlkem_ek, mlkem_dk) = ml_kem_768::KG::keygen_from_seed(d, z);
+		Ok(Self { mlkem_ek, mlkem_dk, p521_sk, p521_pk })
 	}
 
-	/// Returns the 1,184-byte serialized ML-KEM-768 encapsulation (public) key.
-	pub fn encapsulation_key_bytes(&self) -> [u8; MLKEM768_EK_LEN] {
-		self.ek.clone().into_bytes()
+	/// Returns the 1,250-byte serialized hybrid public key (`mlkem_ek(1184) || p521_packed(66)`).
+	pub fn public_key_bytes(&self) -> [u8; HYBRID_TRANSPORT_PK_LEN] {
+		let mut out = [0u8; HYBRID_TRANSPORT_PK_LEN];
+		out[..MLKEM768_EK_LEN].copy_from_slice(&self.mlkem_ek.clone().into_bytes());
+		out[MLKEM768_EK_LEN..].copy_from_slice(&self.p521_pk);
+		out
 	}
 
-	/// Decapsulates a 1,088-byte ML-KEM-768 ciphertext into a 32-byte shared secret.
-	pub fn decapsulate(&self, ct_bytes: &[u8; MLKEM768_CT_LEN]) -> Result<[u8; 32], PqTransportError> {
-		let ct = ml_kem_768::CipherText::try_from_bytes(*ct_bytes)
-			.map_err(|_| PqTransportError::InvalidMlKemEncoding)?;
-		let ss = self.dk.try_decaps(&ct).map_err(|_| PqTransportError::InvalidMlKemEncoding)?;
-		Ok(ss.into_bytes())
+	/// Returns the 1,184-byte ML-KEM-768 encapsulation key half.
+	pub fn mlkem_encapsulation_key_bytes(&self) -> [u8; MLKEM768_EK_LEN] {
+		self.mlkem_ek.clone().into_bytes()
+	}
+
+	/// Returns the 66-byte `P521packed` public key half.
+	pub fn p521_public_key_bytes(&self) -> [u8; P521_PACKED_LEN] {
+		self.p521_pk
+	}
+
+	/// Returns the 32-byte `transport_id` tagged hash of [`Self::public_key_bytes`].
+	pub fn transport_id(&self) -> [u8; TRANSPORT_ID_LEN] {
+		transport_id_from_pubkey(&self.public_key_bytes())
+	}
+
+	/// Decapsulates a 1,154-byte `ML-KEM-768 + P521packed` ciphertext into a 98-byte
+	/// concatenated shared secret (`mlkem_ss(32) || p521_ecdh_packed(66)`).
+	pub fn decapsulate(
+		&self, ct_bytes: &[u8; HYBRID_TRANSPORT_CT_LEN],
+	) -> Result<[u8; HYBRID_TRANSPORT_SS_LEN], PqTransportError> {
+		let mlkem_ct_bytes: [u8; MLKEM768_CT_LEN] =
+			ct_bytes[..MLKEM768_CT_LEN].try_into().expect("slice length checked");
+		let p521_epk_bytes: [u8; P521_PACKED_LEN] =
+			ct_bytes[MLKEM768_CT_LEN..].try_into().expect("slice length checked");
+
+		let epk = p521_point_from_packed(&p521_epk_bytes).map_err(|_| PqTransportError::BadMac)?;
+		let dh_packed = p521_packed_from_point(epk * self.p521_sk)
+			.map_err(|_| PqTransportError::BadMac)?;
+
+		let mlkem_ct = ml_kem_768::CipherText::try_from_bytes(mlkem_ct_bytes)
+			.map_err(|_| PqTransportError::BadMac)?;
+		let mlkem_ss = self
+			.mlkem_dk
+			.try_decaps(&mlkem_ct)
+			.map_err(|_| PqTransportError::BadMac)?
+			.into_bytes();
+
+		let mut out = [0u8; HYBRID_TRANSPORT_SS_LEN];
+		out[..MLKEM768_SS_LEN].copy_from_slice(&mlkem_ss);
+		out[MLKEM768_SS_LEN..].copy_from_slice(&dh_packed);
+		Ok(out)
 	}
 }
 
@@ -215,8 +344,20 @@ pub fn validate_mlkem768_ek(ek_bytes: &[u8; MLKEM768_EK_LEN]) -> Result<(), PqTr
 		.map_err(|_| PqTransportError::InvalidMlKemEncoding)
 }
 
-/// Encapsulates a 32-byte shared secret to a remote ML-KEM-768 encapsulation
-/// key using 32 fresh bytes of cryptographic randomness `m`.
+/// Validates a 1,250-byte `ML-KEM-768 + P521packed` hybrid transport public key.
+pub fn validate_hybrid_transport_pk(
+	pk_bytes: &[u8; HYBRID_TRANSPORT_PK_LEN],
+) -> Result<(), PqTransportError> {
+	let ek: [u8; MLKEM768_EK_LEN] =
+		pk_bytes[..MLKEM768_EK_LEN].try_into().expect("slice length checked");
+	let p521_pk: [u8; P521_PACKED_LEN] =
+		pk_bytes[MLKEM768_EK_LEN..].try_into().expect("slice length checked");
+	validate_mlkem768_ek(&ek)?;
+	p521_point_from_packed(&p521_pk)?;
+	Ok(())
+}
+
+/// Encapsulates a 32-byte shared secret to a bare ML-KEM-768 encapsulation key using 32 random bytes `m`.
 pub fn encapsulate_mlkem768(
 	ek_bytes: &[u8; MLKEM768_EK_LEN], m: &[u8; 32],
 ) -> Result<([u8; 32], [u8; MLKEM768_CT_LEN]), PqTransportError> {
@@ -226,37 +367,63 @@ pub fn encapsulate_mlkem768(
 	Ok((ss.into_bytes(), ct.into_bytes()))
 }
 
-/// IND-CCA2-preserving domain-separated hybrid KEM combiner.
-///
-/// Combines a classical secp256k1 ECDH secret and an ML-KEM-768 shared secret
-/// while binding the ML-KEM ciphertext and encapsulation key into the hash
-/// input so re-encapsulation or key-substitution attacks cannot preserve the
-/// combined secret.
-pub fn combine_hybrid_shared_secret(
-	domain: &[u8], ecdh_ss: &[u8; 32], mlkem_ss: &[u8; 32], mlkem_ct: &[u8], mlkem_ek: &[u8],
-) -> [u8; 32] {
-	let mut engine = HmacEngine::<Sha256>::new(domain);
-	engine.input(ecdh_ss);
-	engine.input(mlkem_ss);
-	engine.input(&(mlkem_ct.len() as u32).to_be_bytes());
-	engine.input(mlkem_ct);
-	engine.input(&(mlkem_ek.len() as u32).to_be_bytes());
-	engine.input(mlkem_ek);
-	Hmac::from_engine(engine).to_byte_array()
+/// Encapsulates a 98-byte shared secret and 1,154-byte ciphertext to a 1,250-byte
+/// `ML-KEM-768 + P521packed` public key using 98 bytes of randomness `m(32) || p521_esk(66)`.
+pub fn encapsulate_hybrid_transport(
+	pk_bytes: &[u8; HYBRID_TRANSPORT_PK_LEN], seed: &[u8; HYBRID_TRANSPORT_ENCAPS_SEED_LEN],
+) -> Result<([u8; HYBRID_TRANSPORT_SS_LEN], [u8; HYBRID_TRANSPORT_CT_LEN]), PqTransportError> {
+	let ek_bytes: [u8; MLKEM768_EK_LEN] =
+		pk_bytes[..MLKEM768_EK_LEN].try_into().expect("slice length checked");
+	let p521_pk_bytes: [u8; P521_PACKED_LEN] =
+		pk_bytes[MLKEM768_EK_LEN..].try_into().expect("slice length checked");
+	let m: [u8; 32] = seed[..32].try_into().expect("slice length checked");
+	let p521_esk_bytes: [u8; P521_SCALAR_LEN] = seed[32..98].try_into().expect("slice length checked");
+
+	let peer_p521 = p521_point_from_packed(&p521_pk_bytes)?;
+	let esk = p521_scalar_from_seed(&p521_esk_bytes)?;
+	let epk_packed = p521_packed_from_point(P521Point::GENERATOR * esk)?;
+	let dh_packed = p521_packed_from_point(peer_p521 * esk)?;
+
+	let (mlkem_ss, mlkem_ct) = encapsulate_mlkem768(&ek_bytes, &m)?;
+
+	let mut ss = [0u8; HYBRID_TRANSPORT_SS_LEN];
+	ss[..MLKEM768_SS_LEN].copy_from_slice(&mlkem_ss);
+	ss[MLKEM768_SS_LEN..].copy_from_slice(&dh_packed);
+
+	let mut ct = [0u8; HYBRID_TRANSPORT_CT_LEN];
+	ct[..MLKEM768_CT_LEN].copy_from_slice(&mlkem_ct);
+	ct[MLKEM768_CT_LEN..].copy_from_slice(&epk_packed);
+	Ok((ss, ct))
 }
 
-fn initial_ck_and_h(responder_node_id: &PublicKey, responder_ek: &[u8; MLKEM768_EK_LEN]) -> ([u8; 32], [u8; 32]) {
+fn hkdf3(salt: &[u8], ikm: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+	let mut prk_eng = HmacEngine::<Sha256>::new(salt);
+	prk_eng.input(ikm);
+	let prk = Hmac::from_engine(prk_eng).to_byte_array();
+
+	let mut h1 = HmacEngine::<Sha256>::new(&prk);
+	h1.input(&[1u8]);
+	let t1 = Hmac::from_engine(h1).to_byte_array();
+
+	let mut h2 = HmacEngine::<Sha256>::new(&prk);
+	h2.input(&t1);
+	h2.input(&[2u8]);
+	let t2 = Hmac::from_engine(h2).to_byte_array();
+
+	let mut h3 = HmacEngine::<Sha256>::new(&prk);
+	h3.input(&t2);
+	h3.input(&[3u8]);
+	let t3 = Hmac::from_engine(h3).to_byte_array();
+
+	(t1, t2, t3)
+}
+
+fn initial_ck_and_h() -> ([u8; 32], [u8; 32]) {
 	let ck = Sha256::hash(PROTOCOL_NAME).to_byte_array();
 	let mut h_eng = Sha256::engine();
 	h_eng.input(&ck);
 	h_eng.input(PROLOGUE);
-	let h0 = Sha256::from_engine(h_eng).to_byte_array();
-
-	let mut h1_eng = Sha256::engine();
-	h1_eng.input(&h0);
-	h1_eng.input(&responder_node_id.serialize());
-	h1_eng.input(responder_ek);
-	let h = Sha256::from_engine(h1_eng).to_byte_array();
+	let h = Sha256::from_engine(h_eng).to_byte_array();
 	(ck, h)
 }
 
@@ -278,7 +445,9 @@ fn aead_encrypt(key: &[u8; 32], n: u64, ad: &[u8], plaintext: &[u8]) -> Vec<u8> 
 	out
 }
 
-fn aead_decrypt(key: &[u8; 32], n: u64, ad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, PqTransportError> {
+fn aead_decrypt(
+	key: &[u8; 32], n: u64, ad: &[u8], ciphertext: &[u8],
+) -> Result<Vec<u8>, PqTransportError> {
 	if ciphertext.len() < 16 {
 		return Err(PqTransportError::BadMac);
 	}
@@ -295,31 +464,40 @@ fn aead_decrypt(key: &[u8; 32], n: u64, ad: &[u8], ciphertext: &[u8]) -> Result<
 
 enum PqNoiseState {
 	OutboundPreActOne {
-		their_node_id: PublicKey,
-		their_mlkem_ek: [u8; MLKEM768_EK_LEN],
-		ie: SecretKey,
+		our_static: PqTransportKeypair,
+		their_transport_id: [u8; TRANSPORT_ID_LEN],
 		ck: [u8; 32],
 		h: [u8; 32],
 	},
 	OutboundPostActOne {
-		ie: SecretKey,
-		ie_mlkem_dk: ml_kem_768::DecapsKey,
-		ie_mlkem_ek: [u8; MLKEM768_EK_LEN],
+		our_static: PqTransportKeypair,
+		their_transport_id: [u8; TRANSPORT_ID_LEN],
+		our_ephemeral: PqTransportKeypair,
+		ck: [u8; 32],
+		h: [u8; 32],
+	},
+	OutboundPostActThree {
+		our_static: PqTransportKeypair,
+		their_static_pk: [u8; HYBRID_TRANSPORT_PK_LEN],
+		temp_k3: [u8; 32],
 		ck: [u8; 32],
 		h: [u8; 32],
 	},
 	InboundPreActOne {
-		our_mlkem: PqTransportKeypair,
+		our_static: PqTransportKeypair,
+		our_transport_id: [u8; TRANSPORT_ID_LEN],
 		ck: [u8; 32],
 		h: [u8; 32],
 	},
 	InboundPostActTwo {
-		re: SecretKey,
+		our_static: PqTransportKeypair,
 		temp_k2: [u8; 32],
 		ck: [u8; 32],
 		h: [u8; 32],
 	},
 	Finished {
+		their_static_pk: [u8; HYBRID_TRANSPORT_PK_LEN],
+		peer_authenticated: bool,
 		sk: [u8; 32],
 		sn: u64,
 		sck: [u8; 32],
@@ -327,59 +505,84 @@ enum PqNoiseState {
 		rn: u64,
 		rck: [u8; 32],
 	},
+	Failed,
 }
 
-/// Hybrid secp256k1 + ML-KEM-768 BOLT 8 peer channel encryptor.
+/// 4-act hybrid `ML-KEM-768 + P521packed` BOLT 8 peer channel encryptor
+/// (`Noise_X1X1psk0+mlkem_MLKEM768+P521packed_ChaChaPoly_SHA256`, Delving #3921).
 pub struct PqPeerChannelEncryptor {
-	their_node_id: Option<PublicKey>,
 	state: PqNoiseState,
 }
 
 impl PqPeerChannelEncryptor {
-	/// Starts an outbound hybrid PQ handshake to `their_node_id` using their
-	/// validated 1,184-byte static ML-KEM-768 encapsulation key.
+	/// Starts an outbound `#3921` handshake using `our_static` and the responder's 32-byte
+	/// `their_transport_id` (`H_tag("lightning/transport_id", responder_static_pk)`).
 	pub fn new_outbound(
-		their_node_id: PublicKey, their_mlkem_ek: [u8; MLKEM768_EK_LEN],
-		ephemeral_key: SecretKey,
+		our_static: PqTransportKeypair, their_transport_id: [u8; TRANSPORT_ID_LEN],
 	) -> Result<Self, PqTransportError> {
-		validate_mlkem768_ek(&their_mlkem_ek)?;
-		let (ck, h) = initial_ck_and_h(&their_node_id, &their_mlkem_ek);
+		let (ck, h) = initial_ck_and_h();
 		Ok(Self {
-			their_node_id: Some(their_node_id),
-			state: PqNoiseState::OutboundPreActOne {
-				their_node_id,
-				their_mlkem_ek,
-				ie: ephemeral_key,
-				ck,
-				h,
-			},
+			state: PqNoiseState::OutboundPreActOne { our_static, their_transport_id, ck, h },
 		})
 	}
 
-	/// Starts an inbound hybrid PQ handshake using `node_signer`'s static
-	/// secp256k1 identity and `our_mlkem` static ML-KEM-768 keypair.
-	pub fn new_inbound<NS: NodeSigner>(
-		node_signer: &NS, our_mlkem: PqTransportKeypair,
-	) -> Result<Self, PqTransportError> {
-		let our_node_id = node_signer
-			.get_node_id(Recipient::Node)
-			.map_err(|_| PqTransportError::EcdhFailed)?;
-		let our_ek = our_mlkem.encapsulation_key_bytes();
-		let (ck, h) = initial_ck_and_h(&our_node_id, &our_ek);
+	/// Starts an inbound `#3921` handshake using `our_static`.
+	pub fn new_inbound(our_static: PqTransportKeypair) -> Result<Self, PqTransportError> {
+		let our_transport_id = our_static.transport_id();
+		let (ck, h) = initial_ck_and_h();
 		Ok(Self {
-			their_node_id: None,
-			state: PqNoiseState::InboundPreActOne { our_mlkem, ck, h },
+			state: PqNoiseState::InboundPreActOne { our_static, our_transport_id, ck, h },
 		})
 	}
 
-	/// Returns the authenticated remote peer's `node_id` once known.
-	pub fn their_node_id(&self) -> Option<PublicKey> {
-		self.their_node_id
-	}
-
-	/// Returns true when the 3-act handshake is complete and transport framing is active.
+	/// Returns true when the 4-act handshake is complete and transport encryption is active.
 	pub fn is_ready_for_encryption(&self) -> bool {
 		matches!(self.state, PqNoiseState::Finished { .. })
+	}
+
+	/// Returns true once the peer has proven possession of its static hybrid KEM private key
+	/// (after Act 4 on the initiator; after decrypting the first transport length header on the
+	/// responder).
+	pub fn is_peer_authenticated(&self) -> bool {
+		matches!(self.state, PqNoiseState::Finished { peer_authenticated: true, .. })
+	}
+
+	/// Returns the authenticated peer's 1,250-byte static hybrid public key, or `None` before
+	/// authentication completes.
+	pub fn remote_static_pubkey(&self) -> Option<&[u8; HYBRID_TRANSPORT_PK_LEN]> {
+		match &self.state {
+			PqNoiseState::Finished { their_static_pk, peer_authenticated: true, .. } => {
+				Some(their_static_pk)
+			},
+			_ => None,
+		}
+	}
+
+	/// Returns the claimed (or authenticated) remote peer's 32-byte `transport_id` once known
+	/// (after Act 3 on the responder, or after Act 4 on the initiator).
+	pub fn remote_transport_id(&self) -> Option<[u8; TRANSPORT_ID_LEN]> {
+		match &self.state {
+			PqNoiseState::Finished { their_static_pk, .. } => {
+				Some(transport_id_from_pubkey(their_static_pk))
+			},
+			PqNoiseState::OutboundPostActThree { their_static_pk, .. } => {
+				Some(transport_id_from_pubkey(their_static_pk))
+			},
+			_ => None,
+		}
+	}
+
+	/// Returns `(ck, h)` during an in-progress handshake (used to verify `#3921` test vectors).
+	#[cfg(test)]
+	pub(crate) fn handshake_ck_and_h(&self) -> Option<([u8; 32], [u8; 32])> {
+		match &self.state {
+			PqNoiseState::OutboundPreActOne { ck, h, .. }
+			| PqNoiseState::OutboundPostActOne { ck, h, .. }
+			| PqNoiseState::OutboundPostActThree { ck, h, .. }
+			| PqNoiseState::InboundPreActOne { ck, h, .. }
+			| PqNoiseState::InboundPostActTwo { ck, h, .. } => Some((*ck, *h)),
+			_ => None,
+		}
 	}
 
 	pub(crate) fn next_noise_step(&self) -> crate::ln::peer_channel_encryptor::NextNoiseStep {
@@ -390,7 +593,8 @@ impl PqPeerChannelEncryptor {
 			},
 			PqNoiseState::OutboundPostActOne { .. } => NextNoiseStep::ActTwo,
 			PqNoiseState::InboundPostActTwo { .. } => NextNoiseStep::ActThree,
-			PqNoiseState::Finished { .. } => NextNoiseStep::NoiseComplete,
+			PqNoiseState::OutboundPostActThree { .. } => NextNoiseStep::ActFour,
+			PqNoiseState::Finished { .. } | PqNoiseState::Failed => NextNoiseStep::NoiseComplete,
 		}
 	}
 
@@ -401,71 +605,67 @@ impl PqPeerChannelEncryptor {
 		}
 	}
 
-	/// Produces Act 1 (`2,322` bytes) on the outbound side.
-	///
-	/// `encaps_seed` must be 32 fresh random bytes; `eph_kem_d` and `eph_kem_z`
-	/// must be 64 fresh random bytes for the initiator's ephemeral ML-KEM-768 keypair.
+	/// Initiator Act 1 (`-> psk, r, e`, 1,283 bytes):
+	/// `version(1) || r(16) || e.pub(1250) || c(16)`.
 	pub fn get_act_one(
-		&mut self, encaps_seed: &[u8; 32], eph_kem_d: [u8; 32], eph_kem_z: [u8; 32],
+		&mut self, nonce_r: [u8; 16], eph_key_seed: &[u8; HYBRID_TRANSPORT_KEY_SEED_LEN],
 	) -> Result<Vec<u8>, PqTransportError> {
-		let (their_node_id, their_mlkem_ek, ie, mut ck, mut h) = match &self.state {
-			PqNoiseState::OutboundPreActOne {
-				their_node_id,
-				their_mlkem_ek,
-				ie,
-				ck,
-				h,
-			} => (*their_node_id, *their_mlkem_ek, *ie, *ck, *h),
+		let state = core::mem::replace(&mut self.state, PqNoiseState::Failed);
+		let (our_static, their_transport_id, mut ck, mut h) = match state {
+			PqNoiseState::OutboundPreActOne { our_static, their_transport_id, ck, h } => {
+				(our_static, their_transport_id, ck, h)
+			},
 			_ => return Err(PqTransportError::InvalidState("expected OutboundPreActOne")),
 		};
 
-		let secp = Secp256k1::signing_only();
-		let e_i = PublicKey::from_secret_key(&secp, &ie).serialize();
-		let (ss_static, ct_static) = encapsulate_mlkem768(&their_mlkem_ek, encaps_seed)?;
-		let (ie_mlkem_ek_obj, ie_mlkem_dk) = ml_kem_768::KG::keygen_from_seed(eph_kem_d, eph_kem_z);
-		let ie_mlkem_ek = ie_mlkem_ek_obj.into_bytes();
+		let (new_ck, temp_h, _temp_k0) = hkdf3(&ck, &their_transport_id);
+		ck = new_ck;
+		mix_hash(&mut h, &temp_h);
 
-		mix_hash(&mut h, &e_i);
-		mix_hash(&mut h, &ct_static);
-		mix_hash(&mut h, &ie_mlkem_ek);
-
-		let ecdh_es = SharedSecret::new(&their_node_id, &ie).secret_bytes();
-		let es = combine_hybrid_shared_secret(
-			COMBINER_DOMAIN_ES,
-			&ecdh_es,
-			&ss_static,
-			&ct_static,
-			&their_mlkem_ek,
-		);
-		let (new_ck, temp_k1) = hkdf_extract_expand_twice(&ck, &es);
+		mix_hash(&mut h, &nonce_r);
+		let (new_ck, temp_k1) = hkdf_extract_expand_twice(&ck, &nonce_r);
 		ck = new_ck;
 
-		let mac1 = aead_encrypt(&temp_k1, 0, &h, &[]);
-		mix_hash(&mut h, &mac1);
+		let our_ephemeral = PqTransportKeypair::from_key_seed(eph_key_seed)?;
+		let e_pub = our_ephemeral.public_key_bytes();
+		mix_hash(&mut h, &e_pub);
+
+		let c = aead_encrypt(&temp_k1, 0, &h, &[]);
+		mix_hash(&mut h, &c);
 
 		let mut out = Vec::with_capacity(PQ_ACT_ONE_LEN);
 		out.push(HANDSHAKE_VERSION_PQ_MLKEM768);
-		out.extend_from_slice(&e_i);
-		out.extend_from_slice(&ct_static);
-		out.extend_from_slice(&ie_mlkem_ek);
-		out.extend_from_slice(&mac1);
+		out.extend_from_slice(&nonce_r);
+		out.extend_from_slice(&e_pub);
+		out.extend_from_slice(&c);
 		debug_assert_eq!(out.len(), PQ_ACT_ONE_LEN);
 
 		self.state = PqNoiseState::OutboundPostActOne {
-			ie,
-			ie_mlkem_dk,
-			ie_mlkem_ek,
+			our_static,
+			their_transport_id,
+			our_ephemeral,
 			ck,
 			h,
 		};
 		Ok(out)
 	}
 
-	/// Processes Act 1 on the inbound side and produces Act 2 (`1,138` bytes).
-	pub fn process_act_one_with_keys<NS: NodeSigner>(
-		&mut self, act_one: &[u8], node_signer: &NS, ephemeral_key: SecretKey,
-		eph_encaps_seed: &[u8; 32],
+	/// Responder processes Act 1 (1,283 bytes) and produces Act 2 (`<- ekem, s`, 2,437 bytes):
+	/// `version(1) || ct(1154) || c(1266) || t(16)`.
+	///
+	/// Strictly validates the Act 1 tag before parsing `re` and aborts silently on wrong
+	/// `transport_id` or tampered bytes.
+	pub fn process_act_one_and_get_act_two(
+		&mut self, act_one: &[u8], act2_encaps_seed: &[u8; HYBRID_TRANSPORT_ENCAPS_SEED_LEN],
 	) -> Result<Vec<u8>, PqTransportError> {
+		let state = core::mem::replace(&mut self.state, PqNoiseState::Failed);
+		let (our_static, our_transport_id, mut ck, mut h) = match state {
+			PqNoiseState::InboundPreActOne { our_static, our_transport_id, ck, h } => {
+				(our_static, our_transport_id, ck, h)
+			},
+			_ => return Err(PqTransportError::InvalidState("expected InboundPreActOne")),
+		};
+
 		if act_one.len() != PQ_ACT_ONE_LEN {
 			return Err(PqTransportError::InvalidLength {
 				expected: PQ_ACT_ONE_LEN,
@@ -476,91 +676,68 @@ impl PqPeerChannelEncryptor {
 			return Err(PqTransportError::UnsupportedVersion(act_one[0]));
 		}
 
-		let (our_mlkem, mut ck, mut h) = match &self.state {
-			PqNoiseState::InboundPreActOne { our_mlkem, ck, h } => {
-				(our_mlkem.clone(), *ck, *h)
-			},
-			_ => return Err(PqTransportError::InvalidState("expected InboundPreActOne")),
-		};
+		let r = &act_one[1..17];
+		let re_bytes: [u8; HYBRID_TRANSPORT_PK_LEN] =
+			act_one[17..17 + HYBRID_TRANSPORT_PK_LEN].try_into().expect("slice length checked");
+		let c_tag = &act_one[PQ_ACT_ONE_LEN - 16..];
 
-		let e_i_bytes = &act_one[1..34];
-		let ct_static: [u8; MLKEM768_CT_LEN] = act_one[34..34 + MLKEM768_CT_LEN]
-			.try_into()
-			.expect("slice length checked");
-		let ie_mlkem_ek: [u8; MLKEM768_EK_LEN] =
-			act_one[34 + MLKEM768_CT_LEN..34 + MLKEM768_CT_LEN + MLKEM768_EK_LEN]
-				.try_into()
-				.expect("slice length checked");
-		let mac1 = &act_one[PQ_ACT_ONE_LEN - 16..];
+		let (new_ck, temp_h, _temp_k0) = hkdf3(&ck, &our_transport_id);
+		ck = new_ck;
+		mix_hash(&mut h, &temp_h);
 
-		let e_i = PublicKey::from_slice(e_i_bytes).map_err(|_| PqTransportError::InvalidSecpKey)?;
-		validate_mlkem768_ek(&ie_mlkem_ek)?;
-
-		mix_hash(&mut h, e_i_bytes);
-		mix_hash(&mut h, &ct_static);
-		mix_hash(&mut h, &ie_mlkem_ek);
-
-		let ecdh_es = node_signer
-			.ecdh(Recipient::Node, &e_i, None)
-			.map_err(|_| PqTransportError::EcdhFailed)?
-			.secret_bytes();
-		let ss_static = our_mlkem.decapsulate(&ct_static)?;
-		let our_ek = our_mlkem.encapsulation_key_bytes();
-		let es = combine_hybrid_shared_secret(
-			COMBINER_DOMAIN_ES,
-			&ecdh_es,
-			&ss_static,
-			&ct_static,
-			&our_ek,
-		);
-		let (new_ck, temp_k1) = hkdf_extract_expand_twice(&ck, &es);
+		mix_hash(&mut h, r);
+		let (new_ck, temp_k1) = hkdf_extract_expand_twice(&ck, r);
 		ck = new_ck;
 
-		let _ = aead_decrypt(&temp_k1, 0, &h, mac1)?;
-		mix_hash(&mut h, mac1);
+		mix_hash(&mut h, &re_bytes);
+		let _ = aead_decrypt(&temp_k1, 0, &h, c_tag)?;
+		mix_hash(&mut h, c_tag);
 
-		let secp = Secp256k1::signing_only();
-		let e_r = PublicKey::from_secret_key(&secp, &ephemeral_key).serialize();
-		let (ss_eph, ct_eph) = encapsulate_mlkem768(&ie_mlkem_ek, eph_encaps_seed)?;
+		// Parse `re` ONLY after verifying the Act 1 tag per #3921 Act One step 8.
+		validate_hybrid_transport_pk(&re_bytes)?;
 
-		mix_hash(&mut h, &e_r);
-		mix_hash(&mut h, &ct_eph);
-
-		let ecdh_ee = SharedSecret::new(&e_i, &ephemeral_key).secret_bytes();
-		let ee = combine_hybrid_shared_secret(
-			COMBINER_DOMAIN_EE,
-			&ecdh_ee,
-			&ss_eph,
-			&ct_eph,
-			&ie_mlkem_ek,
-		);
-		let (new_ck, temp_k2) = hkdf_extract_expand_twice(&ck, &ee);
+		// Act Two: <- ekem, s
+		let (ss, ct) = encapsulate_hybrid_transport(&re_bytes, act2_encaps_seed)?;
+		mix_hash(&mut h, &ct);
+		let (new_ck, temp_k2) = hkdf_extract_expand_twice(&ck, &ss);
 		ck = new_ck;
 
-		let mac2 = aead_encrypt(&temp_k2, 0, &h, &[]);
-		mix_hash(&mut h, &mac2);
+		let our_pub = our_static.public_key_bytes();
+		let c = aead_encrypt(&temp_k2, 0, &h, &our_pub);
+		mix_hash(&mut h, &c);
+
+		let t = aead_encrypt(&temp_k2, 1, &h, &[]);
+		mix_hash(&mut h, &t);
 
 		let mut out = Vec::with_capacity(PQ_ACT_TWO_LEN);
 		out.push(HANDSHAKE_VERSION_PQ_MLKEM768);
-		out.extend_from_slice(&e_r);
-		out.extend_from_slice(&ct_eph);
-		out.extend_from_slice(&mac2);
+		out.extend_from_slice(&ct);
+		out.extend_from_slice(&c);
+		out.extend_from_slice(&t);
 		debug_assert_eq!(out.len(), PQ_ACT_TWO_LEN);
 
-		self.state = PqNoiseState::InboundPostActTwo {
-			re: ephemeral_key,
-			temp_k2,
-			ck,
-			h,
-		};
+		self.state = PqNoiseState::InboundPostActTwo { our_static, temp_k2, ck, h };
 		Ok(out)
 	}
 
-	/// Processes Act 2 on the outbound side and produces Act 3 (`66` bytes),
-	/// completing the initiator handshake.
-	pub fn process_act_two<NS: NodeSigner>(
-		&mut self, act_two: &[u8], node_signer: &NS,
+	/// Initiator processes Act 2 (2,437 bytes), checks `transport_id(rs) == expected_id`,
+	/// and produces Act 3 (`-> skem, s`, 2,453 bytes):
+	/// `version(1) || c1(1170) || c2(1266) || t(16)`.
+	pub fn process_act_two_and_get_act_three(
+		&mut self, act_two: &[u8], act3_encaps_seed: &[u8; HYBRID_TRANSPORT_ENCAPS_SEED_LEN],
 	) -> Result<Vec<u8>, PqTransportError> {
+		let state = core::mem::replace(&mut self.state, PqNoiseState::Failed);
+		let (our_static, their_transport_id, our_ephemeral, mut ck, mut h) = match state {
+			PqNoiseState::OutboundPostActOne {
+				our_static,
+				their_transport_id,
+				our_ephemeral,
+				ck,
+				h,
+			} => (our_static, their_transport_id, our_ephemeral, ck, h),
+			_ => return Err(PqTransportError::InvalidState("expected OutboundPostActOne")),
+		};
+
 		if act_two.len() != PQ_ACT_TWO_LEN {
 			return Err(PqTransportError::InvalidLength {
 				expected: PQ_ACT_TWO_LEN,
@@ -571,77 +748,83 @@ impl PqPeerChannelEncryptor {
 			return Err(PqTransportError::UnsupportedVersion(act_two[0]));
 		}
 
-		let (ie, ie_mlkem_dk, ie_mlkem_ek, mut ck, mut h) = match &self.state {
-			PqNoiseState::OutboundPostActOne {
-				ie,
-				ie_mlkem_dk,
-				ie_mlkem_ek,
-				ck,
-				h,
-			} => (*ie, ie_mlkem_dk.clone(), *ie_mlkem_ek, *ck, *h),
-			_ => return Err(PqTransportError::InvalidState("expected OutboundPostActOne")),
-		};
+		let ct_end = 1 + HYBRID_TRANSPORT_CT_LEN;
+		let c_end = ct_end + HYBRID_TRANSPORT_PK_LEN + 16;
+		let ct_bytes: [u8; HYBRID_TRANSPORT_CT_LEN] =
+			act_two[1..ct_end].try_into().expect("slice length checked");
+		let c = &act_two[ct_end..c_end];
+		let t = &act_two[c_end..];
 
-		let e_r_bytes = &act_two[1..34];
-		let ct_eph: [u8; MLKEM768_CT_LEN] = act_two[34..34 + MLKEM768_CT_LEN]
-			.try_into()
-			.expect("slice length checked");
-		let mac2 = &act_two[PQ_ACT_TWO_LEN - 16..];
+		mix_hash(&mut h, &ct_bytes);
+		let ss = our_ephemeral.decapsulate(&ct_bytes)?;
+		drop(our_ephemeral);
 
-		let e_r = PublicKey::from_slice(e_r_bytes).map_err(|_| PqTransportError::InvalidSecpKey)?;
-		let ct_eph_obj = ml_kem_768::CipherText::try_from_bytes(ct_eph)
-			.map_err(|_| PqTransportError::InvalidMlKemEncoding)?;
-
-		mix_hash(&mut h, e_r_bytes);
-		mix_hash(&mut h, &ct_eph);
-
-		let ecdh_ee = SharedSecret::new(&e_r, &ie).secret_bytes();
-		let ss_eph = ie_mlkem_dk
-			.try_decaps(&ct_eph_obj)
-			.map_err(|_| PqTransportError::InvalidMlKemEncoding)?
-			.into_bytes();
-		let ee = combine_hybrid_shared_secret(
-			COMBINER_DOMAIN_EE,
-			&ecdh_ee,
-			&ss_eph,
-			&ct_eph,
-			&ie_mlkem_ek,
-		);
-		let (new_ck, temp_k2) = hkdf_extract_expand_twice(&ck, &ee);
+		let (new_ck, temp_k2) = hkdf_extract_expand_twice(&ck, &ss);
 		ck = new_ck;
 
-		let _ = aead_decrypt(&temp_k2, 0, &h, mac2)?;
-		mix_hash(&mut h, mac2);
+		let rs_vec = aead_decrypt(&temp_k2, 0, &h, c)?;
+		mix_hash(&mut h, c);
+		let _ = aead_decrypt(&temp_k2, 1, &h, t)?;
+		mix_hash(&mut h, t);
 
-		let our_node_id = node_signer
-			.get_node_id(Recipient::Node)
-			.map_err(|_| PqTransportError::EcdhFailed)?;
-		let c = aead_encrypt(&temp_k2, 1, &h, &our_node_id.serialize());
-		mix_hash(&mut h, &c);
+		let rs: [u8; HYBRID_TRANSPORT_PK_LEN] =
+			rs_vec.try_into().map_err(|_| PqTransportError::BadMac)?;
 
-		let se = node_signer
-			.ecdh(Recipient::Node, &e_r, None)
-			.map_err(|_| PqTransportError::EcdhFailed)?
-			.secret_bytes();
-		let (new_ck, temp_k3) = hkdf_extract_expand_twice(&ck, &se);
+		// Mandatory pre-Act-3 check (#3921 Act Two step 11): verify responder's static key
+		// matches the transport_id we dialed BEFORE encrypting our own static key.
+		if transport_id_from_pubkey(&rs) != their_transport_id {
+			return Err(PqTransportError::TransportIdMismatch);
+		}
+		validate_hybrid_transport_pk(&rs)?;
+
+		// Act Three: -> skem, s
+		let (ss3, ct3) = encapsulate_hybrid_transport(&rs, act3_encaps_seed)?;
+		let c1 = aead_encrypt(&temp_k2, 2, &h, &ct3);
+		mix_hash(&mut h, &c1);
+
+		let (new_ck, temp_k3) = hkdf_extract_expand_twice(&ck, &ss3);
 		ck = new_ck;
 
-		let mac3 = aead_encrypt(&temp_k3, 0, &h, &[]);
+		let our_pub = our_static.public_key_bytes();
+		let c2 = aead_encrypt(&temp_k3, 0, &h, &our_pub);
+		mix_hash(&mut h, &c2);
 
-		let (sk, rk) = hkdf_extract_expand_twice(&ck, &[]);
-		self.state = PqNoiseState::Finished { sk, sn: 0, sck: ck, rk, rn: 0, rck: ck };
+		let t3 = aead_encrypt(&temp_k3, 1, &h, &[]);
+		mix_hash(&mut h, &t3);
 
 		let mut out = Vec::with_capacity(PQ_ACT_THREE_LEN);
 		out.push(HANDSHAKE_VERSION_PQ_MLKEM768);
-		out.extend_from_slice(&c);
-		out.extend_from_slice(&mac3);
+		out.extend_from_slice(&c1);
+		out.extend_from_slice(&c2);
+		out.extend_from_slice(&t3);
 		debug_assert_eq!(out.len(), PQ_ACT_THREE_LEN);
+
+		self.state = PqNoiseState::OutboundPostActThree {
+			our_static,
+			their_static_pk: rs,
+			temp_k3,
+			ck,
+			h,
+		};
 		Ok(out)
 	}
 
-	/// Processes Act 3 on the inbound side, authenticating the initiator's
-	/// `node_id` and completing the responder handshake.
-	pub fn process_act_three(&mut self, act_three: &[u8]) -> Result<PublicKey, PqTransportError> {
+	/// Responder processes Act 3 (2,453 bytes), produces Act 4 (`<- skem`, 1,187 bytes),
+	/// and splits transport keys `(rk, sk)`.
+	///
+	/// Per `#3921`, the initiator is NOT yet authenticated until the responder successfully
+	/// decrypts the length header of the initiator's first transport message (`init`).
+	pub fn process_act_three_and_get_act_four(
+		&mut self, act_three: &[u8], act4_encaps_seed: &[u8; HYBRID_TRANSPORT_ENCAPS_SEED_LEN],
+	) -> Result<(Vec<u8>, [u8; HYBRID_TRANSPORT_PK_LEN]), PqTransportError> {
+		let state = core::mem::replace(&mut self.state, PqNoiseState::Failed);
+		let (our_static, temp_k2, mut ck, mut h) = match state {
+			PqNoiseState::InboundPostActTwo { our_static, temp_k2, ck, h } => {
+				(our_static, temp_k2, ck, h)
+			},
+			_ => return Err(PqTransportError::InvalidState("expected InboundPostActTwo")),
+		};
+
 		if act_three.len() != PQ_ACT_THREE_LEN {
 			return Err(PqTransportError::InvalidLength {
 				expected: PQ_ACT_THREE_LEN,
@@ -652,29 +835,116 @@ impl PqPeerChannelEncryptor {
 			return Err(PqTransportError::UnsupportedVersion(act_three[0]));
 		}
 
-		let (re, temp_k2, mut ck, mut h) = match &self.state {
-			PqNoiseState::InboundPostActTwo { re, temp_k2, ck, h } => (*re, *temp_k2, *ck, *h),
-			_ => return Err(PqTransportError::InvalidState("expected InboundPostActTwo")),
-		};
+		let c1_end = 1 + HYBRID_TRANSPORT_CT_LEN + 16;
+		let c2_end = c1_end + HYBRID_TRANSPORT_PK_LEN + 16;
+		let c1 = &act_three[1..c1_end];
+		let c2 = &act_three[c1_end..c2_end];
+		let t3 = &act_three[c2_end..];
 
-		let c = &act_three[1..50];
-		let mac3 = &act_three[50..66];
+		let ct3_vec = aead_decrypt(&temp_k2, 2, &h, c1)?;
+		mix_hash(&mut h, c1);
+		let ct3: [u8; HYBRID_TRANSPORT_CT_LEN] =
+			ct3_vec.try_into().map_err(|_| PqTransportError::BadMac)?;
+		let ss3 = our_static.decapsulate(&ct3)?;
 
-		let s_i_bytes = aead_decrypt(&temp_k2, 1, &h, c)?;
-		let their_node_id =
-			PublicKey::from_slice(&s_i_bytes).map_err(|_| PqTransportError::InvalidSecpKey)?;
-		mix_hash(&mut h, c);
-
-		let se = SharedSecret::new(&their_node_id, &re).secret_bytes();
-		let (new_ck, temp_k3) = hkdf_extract_expand_twice(&ck, &se);
+		let (new_ck, temp_k3) = hkdf_extract_expand_twice(&ck, &ss3);
 		ck = new_ck;
 
-		let _ = aead_decrypt(&temp_k3, 0, &h, mac3)?;
+		let rs_vec = aead_decrypt(&temp_k3, 0, &h, c2)?;
+		mix_hash(&mut h, c2);
+		let _ = aead_decrypt(&temp_k3, 1, &h, t3)?;
+		mix_hash(&mut h, t3);
+
+		let rs: [u8; HYBRID_TRANSPORT_PK_LEN] =
+			rs_vec.try_into().map_err(|_| PqTransportError::BadMac)?;
+		validate_hybrid_transport_pk(&rs)?;
+
+		// Act Four: <- skem
+		let (ss4, ct4) = encapsulate_hybrid_transport(&rs, act4_encaps_seed)?;
+		let c4 = aead_encrypt(&temp_k3, 2, &h, &ct4);
+		mix_hash(&mut h, &c4);
+
+		let (new_ck, temp_k4) = hkdf_extract_expand_twice(&ck, &ss4);
+		ck = new_ck;
+
+		let t4 = aead_encrypt(&temp_k4, 0, &h, &[]);
+		mix_hash(&mut h, &t4);
+
+		let mut out = Vec::with_capacity(PQ_ACT_FOUR_LEN);
+		out.push(HANDSHAKE_VERSION_PQ_MLKEM768);
+		out.extend_from_slice(&c4);
+		out.extend_from_slice(&t4);
+		debug_assert_eq!(out.len(), PQ_ACT_FOUR_LEN);
 
 		let (rk, sk) = hkdf_extract_expand_twice(&ck, &[]);
-		self.their_node_id = Some(their_node_id);
-		self.state = PqNoiseState::Finished { sk, sn: 0, sck: ck, rk, rn: 0, rck: ck };
-		Ok(their_node_id)
+		self.state = PqNoiseState::Finished {
+			their_static_pk: rs,
+			peer_authenticated: false,
+			sk,
+			sn: 0,
+			sck: ck,
+			rk,
+			rn: 0,
+			rck: ck,
+		};
+		Ok((out, rs))
+	}
+
+	/// Initiator processes Act 4 (1,187 bytes), authenticating the responder and splitting
+	/// transport keys `(sk, rk)`.
+	pub fn process_act_four(
+		&mut self, act_four: &[u8],
+	) -> Result<[u8; HYBRID_TRANSPORT_PK_LEN], PqTransportError> {
+		let state = core::mem::replace(&mut self.state, PqNoiseState::Failed);
+		let (our_static, their_static_pk, temp_k3, mut ck, mut h) = match state {
+			PqNoiseState::OutboundPostActThree {
+				our_static,
+				their_static_pk,
+				temp_k3,
+				ck,
+				h,
+			} => (our_static, their_static_pk, temp_k3, ck, h),
+			_ => return Err(PqTransportError::InvalidState("expected OutboundPostActThree")),
+		};
+
+		if act_four.len() != PQ_ACT_FOUR_LEN {
+			return Err(PqTransportError::InvalidLength {
+				expected: PQ_ACT_FOUR_LEN,
+				got: act_four.len(),
+			});
+		}
+		if act_four[0] != HANDSHAKE_VERSION_PQ_MLKEM768 {
+			return Err(PqTransportError::UnsupportedVersion(act_four[0]));
+		}
+
+		let c_end = 1 + HYBRID_TRANSPORT_CT_LEN + 16;
+		let c = &act_four[1..c_end];
+		let t = &act_four[c_end..];
+
+		let ct4_vec = aead_decrypt(&temp_k3, 2, &h, c)?;
+		mix_hash(&mut h, c);
+		let ct4: [u8; HYBRID_TRANSPORT_CT_LEN] =
+			ct4_vec.try_into().map_err(|_| PqTransportError::BadMac)?;
+		let ss4 = our_static.decapsulate(&ct4)?;
+
+		let (new_ck, temp_k4) = hkdf_extract_expand_twice(&ck, &ss4);
+		ck = new_ck;
+
+		let _ = aead_decrypt(&temp_k4, 0, &h, t)?;
+		mix_hash(&mut h, t);
+
+		let (sk, rk) = hkdf_extract_expand_twice(&ck, &[]);
+		self.state = PqNoiseState::Finished {
+			their_static_pk,
+			peer_authenticated: true,
+			sk,
+			sn: 0,
+			sck: ck,
+			rk,
+			rn: 0,
+			rck: ck,
+		};
+		Ok(their_static_pk)
 	}
 
 	/// Encrypts a Lightning wire payload using standard BOLT 8 length+body
@@ -713,13 +983,23 @@ impl PqPeerChannelEncryptor {
 		Ok(out)
 	}
 
-	/// Decrypts an 18-byte BOLT 8 encrypted length prefix.
+	/// Decrypts an 18-byte BOLT 8 encrypted length prefix. On the responder side, a valid
+	/// first header proves the initiator decapsulated Act 4 and marks the peer authenticated.
 	pub fn decrypt_length_header(&mut self, header: &[u8; 18]) -> Result<u16, PqTransportError> {
-		let (rk, rn, rck) = match &mut self.state {
-			PqNoiseState::Finished { rk, rn, rck, .. } => (rk, rn, rck),
+		let (peer_authenticated, rk, rn, rck) = match &mut self.state {
+			PqNoiseState::Finished { peer_authenticated, rk, rn, rck, .. } => {
+				(peer_authenticated, rk, rn, rck)
+			},
 			_ => return Err(PqTransportError::InvalidState("handshake not finished")),
 		};
-		let plain = aead_decrypt(rk, *rn, &[], header)?;
+		let plain = match aead_decrypt(rk, *rn, &[], header) {
+			Ok(p) => p,
+			Err(e) => {
+				self.state = PqNoiseState::Failed;
+				return Err(e);
+			},
+		};
+		*peer_authenticated = true;
 		*rn += 1;
 		if *rn == KEY_ROTATION_INTERVAL {
 			let (new_rck, new_rk) = hkdf_extract_expand_twice(rck, rk);
@@ -731,12 +1011,20 @@ impl PqPeerChannelEncryptor {
 	}
 
 	/// Decrypts a BOLT 8 encrypted body (`expected_len + 16` bytes).
-	pub fn decrypt_message_body(&mut self, body_with_mac: &[u8]) -> Result<Vec<u8>, PqTransportError> {
+	pub fn decrypt_message_body(
+		&mut self, body_with_mac: &[u8],
+	) -> Result<Vec<u8>, PqTransportError> {
 		let (rk, rn, rck) = match &mut self.state {
 			PqNoiseState::Finished { rk, rn, rck, .. } => (rk, rn, rck),
 			_ => return Err(PqTransportError::InvalidState("handshake not finished")),
 		};
-		let plain = aead_decrypt(rk, *rn, &[], body_with_mac)?;
+		let plain = match aead_decrypt(rk, *rn, &[], body_with_mac) {
+			Ok(p) => p,
+			Err(e) => {
+				self.state = PqNoiseState::Failed;
+				return Err(e);
+			},
+		};
 		*rn += 1;
 		if *rn == KEY_ROTATION_INTERVAL {
 			let (new_rck, new_rk) = hkdf_extract_expand_twice(rck, rk);
@@ -764,36 +1052,32 @@ impl PqPeerChannelEncryptor {
 	}
 }
 
-/// Encodes a validated 1,184-byte static ML-KEM-768 encapsulation key as a
-/// BOLT 1 canonical TLV record (`type = 65537`, `len = 1184`) suitable for
+/// Encodes a validated 1,250-byte `ML-KEM-768 + P521packed` static transport public key as a
+/// BOLT 1 canonical TLV record (`type = 65537`, `len = 1250`) suitable for
 /// `UnsignedNodeAnnouncement::excess_data`.
-pub fn encode_mlkem768_node_tlv(
-	ek_bytes: &[u8; MLKEM768_EK_LEN],
+pub fn encode_pq_transport_node_tlv(
+	pk_bytes: &[u8; HYBRID_TRANSPORT_PK_LEN],
 ) -> Result<Vec<u8>, PqTransportError> {
-	validate_mlkem768_ek(ek_bytes)?;
-	let mut buf = Vec::with_capacity(8 + MLKEM768_EK_LEN);
-	BigSize(NODE_ANNOUNCEMENT_TLV_MLKEM768_PK)
+	validate_hybrid_transport_pk(pk_bytes)?;
+	let mut buf = Vec::with_capacity(8 + HYBRID_TRANSPORT_PK_LEN);
+	BigSize(NODE_ANNOUNCEMENT_TLV_PQ_TRANSPORT_PK)
 		.write(&mut buf)
 		.map_err(|_| PqTransportError::InvalidTlv("failed to write TLV type"))?;
-	BigSize(MLKEM768_EK_LEN as u64)
+	BigSize(HYBRID_TRANSPORT_PK_LEN as u64)
 		.write(&mut buf)
 		.map_err(|_| PqTransportError::InvalidTlv("failed to write TLV length"))?;
-	buf.extend_from_slice(ek_bytes);
+	buf.extend_from_slice(pk_bytes);
 	Ok(buf)
 }
 
-/// Decodes and validates an optional ML-KEM-768 encapsulation key TLV
+/// Decodes and validates an optional 1,250-byte `ML-KEM-768 + P521packed` transport key TLV
 /// (`type = 65537`) from a `node_announcement` `excess_data` TLV stream.
-///
-/// Enforces canonical strictly-ascending TLV types, rejects truncated streams,
-/// rejects unknown even TLV types (BOLT 1), and validates the FIPS 203
-/// encapsulation key encoding when present.
-pub fn decode_mlkem768_node_tlv(
+pub fn decode_pq_transport_node_tlv(
 	excess_data: &[u8],
-) -> Result<Option<[u8; MLKEM768_EK_LEN]>, PqTransportError> {
+) -> Result<Option<[u8; HYBRID_TRANSPORT_PK_LEN]>, PqTransportError> {
 	let mut cursor = crate::io::Cursor::new(excess_data);
 	let mut prev_type: Option<u64> = None;
-	let mut found: Option<[u8; MLKEM768_EK_LEN]> = None;
+	let mut found: Option<[u8; HYBRID_TRANSPORT_PK_LEN]> = None;
 
 	while (cursor.position() as usize) < excess_data.len() {
 		let tlv_type = BigSize::read(&mut cursor)
@@ -819,12 +1103,12 @@ pub fn decode_mlkem768_node_tlv(
 		let val = &excess_data[pos..end];
 		cursor.set_position(end as u64);
 
-		if tlv_type == NODE_ANNOUNCEMENT_TLV_MLKEM768_PK {
-			let ek: [u8; MLKEM768_EK_LEN] = val
+		if tlv_type == NODE_ANNOUNCEMENT_TLV_PQ_TRANSPORT_PK {
+			let pk: [u8; HYBRID_TRANSPORT_PK_LEN] = val
 				.try_into()
-				.map_err(|_| PqTransportError::InvalidTlv("ML-KEM-768 TLV must be 1184 bytes"))?;
-			validate_mlkem768_ek(&ek)?;
-			found = Some(ek);
+				.map_err(|_| PqTransportError::InvalidTlv("PQ transport TLV must be 1250 bytes"))?;
+			validate_hybrid_transport_pk(&pk)?;
+			found = Some(pk);
 		} else if tlv_type % 2 == 0 {
 			return Err(PqTransportError::InvalidTlv("unknown even TLV type"));
 		}
@@ -836,51 +1120,73 @@ pub fn decode_mlkem768_node_tlv(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::sign::KeysManager;
 
-	fn test_keys(seed_byte: u8) -> (KeysManager, PqTransportKeypair) {
-		let seed = [seed_byte; 32];
-		let km = KeysManager::new(&seed, 1_700_000_000, 0, true);
-		let pq = PqTransportKeypair::derive_from_seed(&seed);
-		(km, pq)
+	fn det_seed<const N: usize>(tag: &[u8]) -> [u8; N] {
+		let mut xof = Shake256::default();
+		xof.update(tag);
+		let mut out = [0u8; N];
+		xof.finalize_xof().read(&mut out);
+		out
 	}
 
 	#[test]
-	fn full_hybrid_pq_handshake_and_key_rotation() {
-		let (init_signer, _init_pq) = test_keys(0x11);
-		let (resp_signer, resp_pq) = test_keys(0x22);
+	fn full_4act_hybrid_pq_handshake_and_key_rotation() {
+		let init_kp = PqTransportKeypair::derive_from_seed(&[0x11; 32]);
+		let resp_kp = PqTransportKeypair::derive_from_seed(&[0x22; 32]);
+		let resp_tid = resp_kp.transport_id();
 
-		let resp_node_id = resp_signer.get_node_id(Recipient::Node).unwrap();
-		let init_node_id = init_signer.get_node_id(Recipient::Node).unwrap();
+		let mut initiator = PqPeerChannelEncryptor::new_outbound(init_kp.clone(), resp_tid).unwrap();
+		let mut responder = PqPeerChannelEncryptor::new_inbound(resp_kp.clone()).unwrap();
 
-		let ie = SecretKey::from_slice(&[0x33; 32]).unwrap();
-		let re = SecretKey::from_slice(&[0x44; 32]).unwrap();
-
-		let mut initiator = PqPeerChannelEncryptor::new_outbound(
-			resp_node_id,
-			resp_pq.encapsulation_key_bytes(),
-			ie,
-		)
-		.unwrap();
-		let mut responder =
-			PqPeerChannelEncryptor::new_inbound(&resp_signer, resp_pq).unwrap();
-
-		let act1 = initiator.get_act_one(&[0x55; 32], [0x56; 32], [0x57; 32]).unwrap();
+		let act1 = initiator
+			.get_act_one([0x33; 16], &det_seed::<HYBRID_TRANSPORT_KEY_SEED_LEN>(b"eph"))
+			.unwrap();
 		assert_eq!(act1.len(), PQ_ACT_ONE_LEN);
 		assert_eq!(detect_inbound_handshake_version(act1[0]), Ok(HandshakeVersion::HybridMlKem768));
 
 		let act2 = responder
-			.process_act_one_with_keys(&act1, &resp_signer, re, &[0x66; 32])
+			.process_act_one_and_get_act_two(
+				&act1,
+				&det_seed::<HYBRID_TRANSPORT_ENCAPS_SEED_LEN>(b"act2"),
+			)
 			.unwrap();
 		assert_eq!(act2.len(), PQ_ACT_TWO_LEN);
 
-		let act3 = initiator.process_act_two(&act2, &init_signer).unwrap();
+		let act3 = initiator
+			.process_act_two_and_get_act_three(
+				&act2,
+				&det_seed::<HYBRID_TRANSPORT_ENCAPS_SEED_LEN>(b"act3"),
+			)
+			.unwrap();
 		assert_eq!(act3.len(), PQ_ACT_THREE_LEN);
 
-		let authed_init_id = responder.process_act_three(&act3).unwrap();
-		assert_eq!(authed_init_id, init_node_id);
-		assert!(initiator.is_ready_for_encryption());
+		let (act4, claimed_init_pk) = responder
+			.process_act_three_and_get_act_four(
+				&act3,
+				&det_seed::<HYBRID_TRANSPORT_ENCAPS_SEED_LEN>(b"act4"),
+			)
+			.unwrap();
+		assert_eq!(act4.len(), PQ_ACT_FOUR_LEN);
+		assert_eq!(claimed_init_pk, init_kp.public_key_bytes());
+		// Responder MUST NOT consider initiator authenticated before first transport message!
 		assert!(responder.is_ready_for_encryption());
+		assert!(!responder.is_peer_authenticated());
+		assert!(responder.remote_static_pubkey().is_none());
+
+		let authed_resp_pk = initiator.process_act_four(&act4).unwrap();
+		assert_eq!(authed_resp_pk, resp_kp.public_key_bytes());
+		assert!(initiator.is_peer_authenticated());
+		assert_eq!(initiator.remote_static_pubkey(), Some(&resp_kp.public_key_bytes()));
+
+		// Responder may send init in same flight as Act 4.
+		let resp_first = responder.encrypt_message(b"responder init").unwrap();
+		assert_eq!(initiator.decrypt_message(&resp_first).unwrap(), b"responder init");
+
+		// Initiator's first transport message authenticates the initiator on the responder.
+		let init_first = initiator.encrypt_message(b"initiator init").unwrap();
+		assert_eq!(responder.decrypt_message(&init_first).unwrap(), b"initiator init");
+		assert!(responder.is_peer_authenticated());
+		assert_eq!(responder.remote_static_pubkey(), Some(&init_kp.public_key_bytes()));
 
 		// Cross the 1,000-nonce (500 messages) key rotation boundary in both directions.
 		for i in 0..510u16 {
@@ -897,44 +1203,62 @@ mod tests {
 	}
 
 	#[test]
-	fn tampered_act1_ciphertext_and_wrong_static_key_fail() {
-		let (_init_signer, _) = test_keys(0x11);
-		let (resp_signer, resp_pq) = test_keys(0x22);
-		let (_, wrong_pq) = test_keys(0x99);
-		let resp_node_id = resp_signer.get_node_id(Recipient::Node).unwrap();
+	fn wrong_transport_id_fails_act1_silently_and_mitm_key_fails_act2() {
+		let init_kp = PqTransportKeypair::derive_from_seed(&[0x11; 32]);
+		let resp_kp = PqTransportKeypair::derive_from_seed(&[0x22; 32]);
+		let wrong_kp = PqTransportKeypair::derive_from_seed(&[0x99; 32]);
 
-		let ie = SecretKey::from_slice(&[0x33; 32]).unwrap();
-		let re = SecretKey::from_slice(&[0x44; 32]).unwrap();
-
-		// Flipping a bit in ct_static causes ML-KEM implicit rejection -> BadMac.
-		let mut initiator = PqPeerChannelEncryptor::new_outbound(
-			resp_node_id,
-			resp_pq.encapsulation_key_bytes(),
-			ie,
-		)
-		.unwrap();
-		let mut act1 = initiator.get_act_one(&[0x55; 32], [0x56; 32], [0x57; 32]).unwrap();
-		act1[50] ^= 0x01;
-		let mut responder =
-			PqPeerChannelEncryptor::new_inbound(&resp_signer, resp_pq.clone()).unwrap();
+		// Wrong transport_id fails Act 1 tag verification (identity hiding).
+		let mut init1 =
+			PqPeerChannelEncryptor::new_outbound(init_kp.clone(), wrong_kp.transport_id()).unwrap();
+		let act1 = init1
+			.get_act_one([0x44; 16], &det_seed::<HYBRID_TRANSPORT_KEY_SEED_LEN>(b"eph1"))
+			.unwrap();
+		let mut resp1 = PqPeerChannelEncryptor::new_inbound(resp_kp.clone()).unwrap();
 		assert_eq!(
-			responder.process_act_one_with_keys(&act1, &resp_signer, re, &[0x66; 32]),
+			resp1.process_act_one_and_get_act_two(
+				&act1,
+				&det_seed::<HYBRID_TRANSPORT_ENCAPS_SEED_LEN>(b"a2"),
+			),
 			Err(PqTransportError::BadMac)
 		);
+		// Terminal failure: subsequent calls return InvalidState.
+		assert!(matches!(
+			resp1.process_act_one_and_get_act_two(
+				&act1,
+				&det_seed::<HYBRID_TRANSPORT_ENCAPS_SEED_LEN>(b"a2"),
+			),
+			Err(PqTransportError::InvalidState(_))
+		));
 
-		// Wrong responder ML-KEM key fails transcript binding -> BadMac.
-		let mut initiator2 = PqPeerChannelEncryptor::new_outbound(
-			resp_node_id,
-			resp_pq.encapsulation_key_bytes(),
-			ie,
-		)
-		.unwrap();
-		let act1_good = initiator2.get_act_one(&[0x55; 32], [0x56; 32], [0x57; 32]).unwrap();
-		let mut wrong_responder =
-			PqPeerChannelEncryptor::new_inbound(&resp_signer, wrong_pq).unwrap();
+		// MITM knowing transport_id answers Act 1 with its own static key -> initiator aborts in Act 2
+		// BEFORE encrypting its own static key in Act 3!
+		let mut init2 =
+			PqPeerChannelEncryptor::new_outbound(init_kp.clone(), resp_kp.transport_id()).unwrap();
+		let act1_good = init2
+			.get_act_one([0x45; 16], &det_seed::<HYBRID_TRANSPORT_KEY_SEED_LEN>(b"eph2"))
+			.unwrap();
+		// Craft a rogue responder that uses resp_kp's transport_id as psk0 but sends wrong_kp's static key.
+		let mut mitm = PqPeerChannelEncryptor {
+			state: PqNoiseState::InboundPreActOne {
+				our_static: wrong_kp,
+				our_transport_id: resp_kp.transport_id(),
+				ck: initial_ck_and_h().0,
+				h: initial_ck_and_h().1,
+			},
+		};
+		let mitm_act2 = mitm
+			.process_act_one_and_get_act_two(
+				&act1_good,
+				&det_seed::<HYBRID_TRANSPORT_ENCAPS_SEED_LEN>(b"mitm-a2"),
+			)
+			.unwrap();
 		assert_eq!(
-			wrong_responder.process_act_one_with_keys(&act1_good, &resp_signer, re, &[0x66; 32]),
-			Err(PqTransportError::BadMac)
+			init2.process_act_two_and_get_act_three(
+				&mitm_act2,
+				&det_seed::<HYBRID_TRANSPORT_ENCAPS_SEED_LEN>(b"a3"),
+			),
+			Err(PqTransportError::TransportIdMismatch)
 		);
 	}
 
@@ -969,17 +1293,20 @@ mod tests {
 
 		assert_eq!(detect_inbound_handshake_version(0x00), Ok(HandshakeVersion::Classical));
 		assert_eq!(detect_inbound_handshake_version(0x01), Ok(HandshakeVersion::HybridMlKem768));
-		assert_eq!(detect_inbound_handshake_version(0x02), Err(PqTransportError::UnsupportedVersion(0x02)));
+		assert_eq!(
+			detect_inbound_handshake_version(0x02),
+			Err(PqTransportError::UnsupportedVersion(0x02))
+		);
 	}
 
 	#[test]
-	fn node_announcement_mlkem_tlv_roundtrip_and_validation() {
+	fn node_announcement_pq_transport_tlv_roundtrip_and_validation() {
 		let kp = PqTransportKeypair::derive_from_seed(&[0x77; 32]);
-		let ek = kp.encapsulation_key_bytes();
+		let pk = kp.public_key_bytes();
 
-		let tlv = encode_mlkem768_node_tlv(&ek).unwrap();
-		assert_eq!(decode_mlkem768_node_tlv(&tlv), Ok(Some(ek)));
-		assert_eq!(decode_mlkem768_node_tlv(&[]), Ok(None));
+		let tlv = encode_pq_transport_node_tlv(&pk).unwrap();
+		assert_eq!(decode_pq_transport_node_tlv(&tlv), Ok(Some(pk)));
+		assert_eq!(decode_pq_transport_node_tlv(&[]), Ok(None));
 
 		// Leading unknown odd TLV before 65537 is skipped cleanly.
 		let mut stream = Vec::new();
@@ -987,23 +1314,29 @@ mod tests {
 		BigSize(2).write(&mut stream).unwrap();
 		stream.extend_from_slice(&[0xaa, 0xbb]);
 		stream.extend_from_slice(&tlv);
-		assert_eq!(decode_mlkem768_node_tlv(&stream), Ok(Some(ek)));
+		assert_eq!(decode_pq_transport_node_tlv(&stream), Ok(Some(pk)));
 
 		// Unknown even TLV is rejected per BOLT 1.
 		let mut bad_even = Vec::new();
 		BigSize(65536).write(&mut bad_even).unwrap();
 		BigSize(1).write(&mut bad_even).unwrap();
 		bad_even.push(0x00);
-		assert!(matches!(decode_mlkem768_node_tlv(&bad_even), Err(PqTransportError::InvalidTlv(_))));
+		assert!(matches!(
+			decode_pq_transport_node_tlv(&bad_even),
+			Err(PqTransportError::InvalidTlv(_))
+		));
 
 		// Duplicate / unsorted TLVs are rejected.
 		let mut dup = tlv.clone();
 		dup.extend_from_slice(&tlv);
-		assert!(matches!(decode_mlkem768_node_tlv(&dup), Err(PqTransportError::InvalidTlv(_))));
+		assert!(matches!(
+			decode_pq_transport_node_tlv(&dup),
+			Err(PqTransportError::InvalidTlv(_))
+		));
 
 		// Truncated stream is rejected.
 		assert!(matches!(
-			decode_mlkem768_node_tlv(&tlv[..tlv.len() - 5]),
+			decode_pq_transport_node_tlv(&tlv[..tlv.len() - 5]),
 			Err(PqTransportError::InvalidTlv(_))
 		));
 	}

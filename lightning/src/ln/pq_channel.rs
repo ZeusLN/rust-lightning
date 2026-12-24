@@ -6277,13 +6277,12 @@ mod tests {
 			MessageHandler, OptionalCustomMessageHandler, PeerManager, SocketDescriptor,
 		};
 		use crate::ln::pq_onion::{
-			construct_pq_onion_packet, peel_pq_onion_hop, PqOnionHopSpec, PqOnionPacket,
-			PqPeeledHop,
+			construct_pq_onion_packet, peel_pq_onion_hop, PqOnionHopSpec, PqOnionKeypair,
+			PqOnionPacket, PqOnionSuite, PqPeeledHop,
 		};
 		use crate::ln::pq_transport::PqTransportKeypair;
 		use crate::sign::{KeysManager, NodeSigner, Recipient};
 		use crate::util::test_utils::TestLogger;
-		use bitcoin::secp256k1::SecretKey;
 
 		#[derive(Clone)]
 		struct TestDesc {
@@ -6335,6 +6334,9 @@ mod tests {
 
 		let pq_kp_a = PqTransportKeypair::derive_from_seed(&[0x11; 32]);
 		let pq_kp_b = PqTransportKeypair::derive_from_seed(&[0x22; 32]);
+		// Separate PQ Sphinx onion keypair per #3921 ADR-004.
+		let pq_onion_kp_b =
+			PqOnionKeypair::derive_from_seed(PqOnionSuite::DhkemP521MlKem768, &[0x22; 32]);
 
 		let bob_close_spk = p2mr_script_pubkey(&[0xbb; 32]);
 		let alice_close_spk = p2mr_script_pubkey(&[0xaa; 32]);
@@ -6382,6 +6384,7 @@ mod tests {
 
 		let pm_a = make_pm(km_a, Some(pq_mgr_a.clone()), Some(pq_kp_a.clone()), 0x41);
 		let pm_b = make_pm(km_b, Some(pq_mgr_b.clone()), Some(pq_kp_b.clone()), 0x42);
+		pm_b.register_pq_peer_transport_id(pq_kp_a.transport_id(), id_a);
 		let pm_c = make_pm(km_c, None, None, 0x43);
 
 		// Helper to pump wire buffers between two PeerManagers until quiescent.
@@ -6406,11 +6409,11 @@ mod tests {
 			}
 		};
 
-		// 1. Alice connects to Bob using LIVE hybrid PQNoise (version 0x01)!
+		// 1. Alice connects to Bob using LIVE #3921 4-act hybrid PQNoise (version 0x01)!
 		let mut desc_ab = TestDesc { id: 1, out: Arc::new(Mutex::new(Vec::new())) };
 		let mut desc_ba = TestDesc { id: 2, out: Arc::new(Mutex::new(Vec::new())) };
 		let act1_pq = pm_a
-			.new_outbound_connection_pq(id_b, pq_kp_b.encapsulation_key_bytes(), desc_ab.clone(), None)
+			.new_outbound_connection_pq(id_b, pq_kp_b.transport_id(), desc_ab.clone(), None)
 			.unwrap();
 		assert_eq!(act1_pq.len(), crate::ln::pq_transport::PQ_ACT_ONE_LEN);
 		pm_b.new_inbound_connection(desc_ba.clone(), None).unwrap();
@@ -6476,18 +6479,17 @@ mod tests {
 			.iter()
 			.any(|e| matches!(e, PqChannelEvent::ChannelReady { .. })));
 
-		// 4. Send an HTLC carrying a real ML-KEM-768 PqOnionPacket over live PQNoise!
+		// 4. Send an HTLC carrying a real #3473 DHKEM-P521+ML-KEM-768 PqOnionPacket over live PQNoise!
 		let preimage = PaymentPreimage([0x5a; 32]);
 		let payment_hash = PaymentHash(*Sha256::hash(&preimage.0).as_byte_array());
 		let hop_payload = b"shrincsnet-live-pq-onion-payload".to_vec();
 		let (pq_onion, _) = construct_pq_onion_packet(
 			&[PqOnionHopSpec {
-				node_id: id_b,
-				mlkem_ek: pq_kp_b.encapsulation_key_bytes(),
+				kem_pk: pq_onion_kp_b.public_key_bytes(),
 				payload: hop_payload.clone(),
-				encaps_seed: [0x62; 32],
+				encaps_seed: vec![0x62; PqOnionSuite::DhkemP521MlKem768.encaps_seed_len()],
 			}],
-			&SecretKey::from_slice(&[0x61; 32]).unwrap(),
+			&[0x61; 32],
 			&payment_hash.0,
 		)
 		.unwrap();
@@ -6498,7 +6500,7 @@ mod tests {
 			.unwrap();
 		pump(&pm_a, &mut desc_ab, &pm_b, &mut desc_ba);
 
-		// Bob receives the HTLC, decapsulates the ML-KEM-768 PQ onion, and fulfills!
+		// Bob receives the HTLC, decapsulates the #3473 PQ Sphinx onion, and fulfills!
 		let events_b = pq_mgr_b.get_and_clear_pending_events();
 		match events_b.as_slice() {
 			[PqChannelEvent::HtlcReceived {
@@ -6510,9 +6512,8 @@ mod tests {
 				assert_eq!(*recv_id, htlc_id);
 				assert_eq!(*amount_msat, 50_000_000);
 				let decoded_onion = PqOnionPacket::read(&mut &pq_onion_bytes[..]).unwrap();
-				let km_b_peel = KeysManager::new(&[0x22; 32], 1_700_000_000, 0, true);
 				let peeled =
-					peel_pq_onion_hop(&decoded_onion, &km_b_peel, &pq_kp_b, &payment_hash.0)
+					peel_pq_onion_hop(&decoded_onion, &pq_onion_kp_b, &payment_hash.0)
 						.unwrap();
 				match peeled {
 					PqPeeledHop::Final { payload, .. } => assert_eq!(payload, hop_payload),

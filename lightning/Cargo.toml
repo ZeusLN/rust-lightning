@@ -32,8 +32,8 @@ std = ["chacha20-poly1305/std", "bdk_shrincs?/std"]
 
 # Experimental post-quantum Hashcover / Hashstone P2MR + TRUC v3 channels.
 pq_channels = ["dep:bdk_shrincs", "dep:p521-bitcoin", "dep:p521", "dep:sha3", "std"]
-# Experimental hybrid post-quantum BOLT 8 P2P transport and BOLT 4 onion routing (ML-KEM-768).
-pq_p2p = ["dep:fips203", "std"]
+# Experimental hybrid post-quantum BOLT 8 P2P transport (#3921) and BOLT 4 PQ Sphinx (#3473).
+pq_p2p = ["dep:fips203", "dep:p521", "dep:sha3", "std"]
 # Use libp521 draft 4 (132-byte P-521 signatures, verified by bip-p521-tapscript / rbitcoin today).
 p521-draft4 = []
 
