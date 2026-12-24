@@ -485,13 +485,13 @@ where
 	}
 }
 
-/// Process incoming messages and feed outgoing messages on the provided socket using hybrid
-/// post-quantum secp256k1 + ML-KEM-768 BOLT 8 (`0x01`) transport to a peer whose validated
-/// 1,184-byte static ML-KEM-768 encapsulation key is `their_mlkem_ek`.
+/// Process incoming messages and feed outgoing messages on the provided socket using `#3921`
+/// hybrid post-quantum `ML-KEM-768 + P521packed` BOLT 8 (`0x01`, `X1X1psk0+mlkem`) transport to
+/// a peer identified by its 32-byte `their_transport_id`.
 #[cfg(feature = "pq_p2p")]
 pub fn setup_outbound_pq<PM: Deref + 'static + Send + Sync + Clone>(
 	peer_manager: PM, their_node_id: PublicKey,
-	their_mlkem_ek: [u8; lightning::ln::pq_transport::MLKEM768_EK_LEN], stream: StdTcpStream,
+	their_transport_id: [u8; lightning::ln::pq_transport::TRANSPORT_ID_LEN], stream: StdTcpStream,
 ) -> impl std::future::Future<Output = ()>
 where
 	PM::Target: APeerManager<Descriptor = SocketDescriptor>,
@@ -502,7 +502,7 @@ where
 	let last_us = Arc::clone(&us);
 	let handle_opt = if let Ok(initial_send) = peer_manager.as_ref().new_outbound_connection_pq(
 		their_node_id,
-		their_mlkem_ek,
+		their_transport_id,
 		SocketDescriptor::new(Arc::clone(&us)),
 		remote_addr,
 	) {
@@ -549,11 +549,11 @@ where
 }
 
 /// Shorthand for `TcpStream::connect(addr)` followed by [`setup_outbound_pq`] to establish a
-/// live hybrid secp256k1 + ML-KEM-768 BOLT 8 (`0x01`) TCP connection.
+/// live `#3921` hybrid `ML-KEM-768 + P521packed` BOLT 8 (`0x01`) TCP connection.
 #[cfg(feature = "pq_p2p")]
 pub async fn connect_outbound_pq<PM: Deref + 'static + Send + Sync + Clone>(
 	peer_manager: PM, their_node_id: PublicKey,
-	their_mlkem_ek: [u8; lightning::ln::pq_transport::MLKEM768_EK_LEN], addr: SocketAddr,
+	their_transport_id: [u8; lightning::ln::pq_transport::TRANSPORT_ID_LEN], addr: SocketAddr,
 ) -> Option<impl std::future::Future<Output = ()>>
 where
 	PM::Target: APeerManager<Descriptor = SocketDescriptor>,
@@ -562,7 +562,7 @@ where
 	if let Ok(Ok(stream)) =
 		time::timeout(Duration::from_secs(CONNECT_OUTBOUND_TIMEOUT), connect_fut).await
 	{
-		Some(setup_outbound_pq(peer_manager, their_node_id, their_mlkem_ek, stream))
+		Some(setup_outbound_pq(peer_manager, their_node_id, their_transport_id, stream))
 	} else {
 		None
 	}
