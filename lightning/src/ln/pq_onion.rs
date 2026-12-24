@@ -65,8 +65,9 @@ pub const PQ_ONION_PACKET_LEN: usize =
 /// Experimental odd TLV type on `update_add_htlc` (`>= 65536`) carrying a `PqOnionPacket`.
 pub const TLV_UPDATE_ADD_HTLC_PQ_ONION: u64 = 65539;
 /// Experimental odd TLV type on `node_announcement` carrying a node's 1,251-byte
-/// `DHKEM-P521+ML-KEM-768` PQ onion public key (kept separate from BOLT 8 transport keys).
-pub const NODE_ANNOUNCEMENT_TLV_PQ_ONION_PK: u64 = 65541;
+/// `DHKEM-P521+ML-KEM-768` PQ onion public key (kept separate from BOLT 8 transport keys `65537`
+/// and SHRINCS gossip keys `65541`).
+pub const NODE_ANNOUNCEMENT_TLV_PQ_ONION_PK: u64 = 65543;
 /// Fixed minimum failure packet plaintext length (matches classical BOLT 4).
 pub const PQ_FAILURE_PACKET_LEN: usize = 256;
 
@@ -990,7 +991,7 @@ pub fn decrypt_pq_onion_failure(
 }
 
 /// Encodes a validated 1,251-byte `DHKEM-P521+ML-KEM-768` PQ onion public key as a BOLT 1
-/// canonical TLV (`type = 65541`, `len = 1251`) for `UnsignedNodeAnnouncement::excess_data`.
+/// canonical TLV (`type = 65543`, `len = 1251`) for `UnsignedNodeAnnouncement::excess_data`.
 pub fn encode_pq_onion_node_tlv(pk_bytes: &[u8]) -> Result<Vec<u8>, PqOnionError> {
 	validate_pq_onion_pk(PqOnionSuite::DhkemP521MlKem768, pk_bytes)?;
 	let mut buf = Vec::with_capacity(8 + pk_bytes.len());
@@ -1005,7 +1006,7 @@ pub fn encode_pq_onion_node_tlv(pk_bytes: &[u8]) -> Result<Vec<u8>, PqOnionError
 }
 
 /// Decodes and validates an optional 1,251-byte `DHKEM-P521+ML-KEM-768` PQ onion public key TLV
-/// (`type = 65541`) from a `node_announcement` `excess_data` TLV stream.
+/// (`type = 65543`) from a `node_announcement` `excess_data` TLV stream.
 pub fn decode_pq_onion_node_tlv(
 	excess_data: &[u8],
 ) -> Result<Option<[u8; DHKEM_P521_MLKEM768_PK_LEN]>, PqOnionError> {
