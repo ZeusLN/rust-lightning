@@ -256,6 +256,16 @@ pub struct ChannelHandshakeConfig {
 	///
 	/// [`max_htlcs`]: crate::ln::chan_utils::max_htlcs
 	pub our_max_accepted_htlcs: u16,
+
+	/// Optional post-quantum P2MR channel crypto policy advertised by [`ChannelManager`].
+	///
+	/// When `Some(_)` (and not `ClassicalOnly`), [`provided_init_features`] and
+	/// [`provided_node_features`] advertise optional Hashcover / Hashstone P2MR channel feature
+	/// bits (`1001`, `1003`, `1011`, `1013`, `1015`, `1017`, `1019`) together with optional
+	/// `anchor_zero_fee_commitments`. Defaults to `None` so non-SHRINCSnet deployments advertise
+	/// zero PQ channel bits.
+	#[cfg(feature = "pq_channels")]
+	pub pq_channel_policy: Option<crate::types::features::ChannelCryptoPolicy>,
 }
 
 impl Default for ChannelHandshakeConfig {
@@ -273,6 +283,8 @@ impl Default for ChannelHandshakeConfig {
 			negotiate_anchors_zero_fee_htlc_tx: true,
 			negotiate_anchor_zero_fee_commitments: false,
 			our_max_accepted_htlcs: 50,
+			#[cfg(feature = "pq_channels")]
+			pq_channel_policy: None,
 		}
 	}
 }
@@ -305,6 +317,8 @@ impl Readable for ChannelHandshakeConfig {
 			negotiate_anchors_zero_fee_htlc_tx: Readable::read(reader)?,
 			negotiate_anchor_zero_fee_commitments: Readable::read(reader)?,
 			our_max_accepted_htlcs: Readable::read(reader)?,
+			#[cfg(feature = "pq_channels")]
+			pq_channel_policy: None,
 		})
 	}
 }

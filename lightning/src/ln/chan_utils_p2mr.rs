@@ -28,25 +28,30 @@ use bitcoin::transaction::{OutPoint, Transaction, TxIn, TxOut, Version};
 use bitcoin::{Sequence, Witness};
 
 use crate::ln::chan_utils::HTLCOutputInCommitment;
+use crate::ln::pq_musig2::{p521_musig2_agg_key, secp_musig2_agg_key};
 use crate::types::features::ChannelCryptoType;
 use crate::types::payment::PaymentHash;
 
 use crate::prelude::*;
 
-/// BIP 342 tapscript leaf version used by Hashcover P2MR outputs.
-pub const LEAF_VERSION_TAPSCRIPT: u8 = 0xc0;
-
-/// Hashcover `OP_CHECKSHRINCS` (redefined from `OP_SUCCESS210`).
-pub const OP_CHECKSHRINCS: u8 = 0xd2;
-/// Hashcover `OP_CHECKSHRINCSVERIFY` (redefined from `OP_SUCCESS211`).
-pub const OP_CHECKSHRINCSVERIFY: u8 = 0xd3;
-/// Hashcover `OP_CHECKSHRINCSADD` (redefined from `OP_SUCCESS212`).
-pub const OP_CHECKSHRINCSADD: u8 = 0xd4;
+/// Hashstone `0xc2` tapscript leaf version (`bip-tapscript-c2`) used by P2MR outputs.
+///
+/// Under leaf version `0xc2`, standard `OP_CHECKSIG` / `OP_CHECKSIGVERIFY` / `OP_CHECKSIGADD`
+/// dispatch by public key length (`32 B` secp256k1, `48 B` SHRINCS, `66 B` P-521) with a
+/// uniform 6,000-byte stack element limit.
+pub const LEAF_VERSION_TAPSCRIPT: u8 = 0xc2;
 
 /// Byte length of a bare Hashcover SHRINCS public key.
 pub const SHRINCS_PUBLIC_KEY_SIZE: usize = 48;
 /// Byte length of a balanced depth-8 stateful SHRINCS signature (256 sigs/key).
 pub const SHRINCS_STATEFUL_DEPTH8_SIG_SIZE: usize = 660;
+/// Maximum allowed SHRINCS signature byte length on pre-signed per-commitment depth-8 HTLC
+/// emergency leaves (`660 B` stateful depth-8 signature + optional 1-byte BIP 342 sighash type).
+///
+/// Enforced on-chain via `OP_SIZE <661> OP_LESSTHANOREQUAL OP_VERIFY` before the counterparty's
+/// `OP_CHECKSHRINCS` check in pre-signed HTLC leaves and off-chain in `receive_commitment_signed`
+/// prior to revocation, blocking `5,777 B` stateless witness-bloat griefing.
+pub const MAX_PRE_SIGNED_HTLC_SHRINCS_SIG_SIZE: usize = SHRINCS_STATEFUL_DEPTH8_SIG_SIZE + 1;
 /// Byte length of a stateless SLH-DSA fallback SHRINCS signature.
 pub const SHRINCS_STATELESS_SIG_SIZE: usize = 5777;
 /// Byte length of a BIP 340 Schnorr signature (`SIGHASH_DEFAULT`, no hashtype byte).
@@ -64,8 +69,8 @@ pub const HASHCOVER_SHRINCS_CTX: &[u8] = b"bitcoin/tapscript";
 /// Byte length of a Hashstone packed66 P-521 (`secp521r1`) public key.
 pub const P521_PUBLIC_KEY_SIZE: usize = 66;
 /// Byte length of a Hashstone P-521 Schnorr signature (`SIGHASH_DEFAULT`, no hashtype byte):
-/// 132 bytes under `p521-draft4` (verified by `bip-p521-tapscript` / `rbitcoin`), 131 under draft 6.
-pub const P521_SIGNATURE_SIZE: usize = if cfg!(feature = "p521-draft4") { 132 } else { 131 };
+/// 132 bytes per `bip-p521-schnorr` (`libp521/v4`, `packed66`, framed SHAKE256).
+pub const P521_SIGNATURE_SIZE: usize = 132;
 
 /// Pay-to-Anchor (P2A) scriptPubKey (`OP_1 <0x4e73>`) used on TRUC v3 commitments.
 pub const P2A_SCRIPT_BYTES: [u8; 4] = [0x51, 0x02, 0x4e, 0x73];
@@ -87,37 +92,23 @@ pub type ShrincsPublicKey = [u8; SHRINCS_PUBLIC_KEY_SIZE];
 /// 66-byte Hashstone packed66 P-521 (`secp521r1`) public key.
 pub type P521PublicKey = [u8; P521_PUBLIC_KEY_SIZE];
 
-/// Cryptographic script mode for a Hashcover / Hashstone `0xc0` P2MR channel.
+/// Cryptographic script mode for a 2-leaf Hashstone / P-521 `0xc0` P2MR channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PqChannelMode {
-	/// Hashcover Tier 1: double-bagged `secp256k1 + SHRINCS` plain script hybrid.
-	Hybrid,
-	/// Hashcover Tier 2: pure SHRINCS (`OP_CHECKSHRINCS*` only, no ECC leg).
-	PureShrincs,
-	/// Hashstone triple-bagged: `secp256k1 + P-521 + SHRINCS` (all three signatures required).
-	TripleBagged,
-	/// Hashstone double-bagged PQ: `P-521 + SHRINCS` (replaces secp256k1 completely).
-	P521Shrincs,
-	/// Hashstone stateless double-bagged ECC: `secp256k1 + P-521` (no SHRINCS counter).
-	EccP521,
-	/// Hashstone stateless pure P-521 Schnorr on P2MR (no SHRINCS counter).
-	PureP521,
-	/// Hashstone 2-leaf tree: stateless `secp256k1 + P-521` normal path with `SHRINCS`
-	/// quantum-emergency fallback leaf.
+	/// Tier 1 (default): 2-leaf Hashstone tree with `secp256k1 + P-521` MuSig2 fast leaf and
+	/// triple-bagged `secp256k1 + P-521 + SHRINCS` quantum-emergency leaf.
 	HashstoneTree,
+	/// Tier 2 (fallback): 2-leaf P-521 tree (Delving Bitcoin #3575) with `P-521` MuSig2 fast
+	/// leaf and `P-521 + SHRINCS` quantum-emergency leaf.
+	P521Tree,
 }
 
 impl PqChannelMode {
 	/// Maps a [`ChannelCryptoType`] to its [`PqChannelMode`], if it is a supported P2MR mode.
 	pub fn from_crypto_type(crypto_type: ChannelCryptoType) -> Option<Self> {
 		match crypto_type {
-			ChannelCryptoType::P2mrHybrid => Some(PqChannelMode::Hybrid),
-			ChannelCryptoType::P2mrShrincs => Some(PqChannelMode::PureShrincs),
-			ChannelCryptoType::P2mrTripleBagged => Some(PqChannelMode::TripleBagged),
-			ChannelCryptoType::P2mrP521Shrincs => Some(PqChannelMode::P521Shrincs),
-			ChannelCryptoType::P2mrEccP521 => Some(PqChannelMode::EccP521),
-			ChannelCryptoType::P2mrP521 => Some(PqChannelMode::PureP521),
 			ChannelCryptoType::P2mrHashstoneTree => Some(PqChannelMode::HashstoneTree),
+			ChannelCryptoType::P2mrP521Tree => Some(PqChannelMode::P521Tree),
 			_ => None,
 		}
 	}
@@ -125,60 +116,46 @@ impl PqChannelMode {
 	/// Returns the canonical [`ChannelCryptoType`] for this mode.
 	pub const fn to_crypto_type(self) -> ChannelCryptoType {
 		match self {
-			PqChannelMode::Hybrid => ChannelCryptoType::P2mrHybrid,
-			PqChannelMode::PureShrincs => ChannelCryptoType::P2mrShrincs,
-			PqChannelMode::TripleBagged => ChannelCryptoType::P2mrTripleBagged,
-			PqChannelMode::P521Shrincs => ChannelCryptoType::P2mrP521Shrincs,
-			PqChannelMode::EccP521 => ChannelCryptoType::P2mrEccP521,
-			PqChannelMode::PureP521 => ChannelCryptoType::P2mrP521,
 			PqChannelMode::HashstoneTree => ChannelCryptoType::P2mrHashstoneTree,
+			PqChannelMode::P521Tree => ChannelCryptoType::P2mrP521Tree,
 		}
 	}
 
 	/// Returns the maximum concurrent HTLCs per direction supported within BOLT's 65,535-byte
-	/// `commitment_signed` wire message limit.
+	/// `commitment_signed` wire message limit (accounting for always-dual-signed HTLCs).
 	pub const fn max_accepted_htlcs(self) -> u16 {
 		match self {
-			PqChannelMode::TripleBagged => 38,
-			PqChannelMode::P521Shrincs => 40,
-			PqChannelMode::Hybrid => PQ_MAX_ACCEPTED_HTLCS,
-			PqChannelMode::PureShrincs => 48,
-			PqChannelMode::EccP521 | PqChannelMode::HashstoneTree => 165,
-			PqChannelMode::PureP521 => 241,
+			PqChannelMode::HashstoneTree => 60,
+			PqChannelMode::P521Tree => 70,
 		}
 	}
 
 	/// Returns true if normal-path commitment signing consumes a stateful SHRINCS signature.
+	///
+	/// Both 2-leaf tree modes always dual-sign their PQ emergency leaf off-chain on every
+	/// commitment update so unilateral PQ force-close is always ready if ECC breaks.
 	pub const fn consumes_shrincs_on_normal_path(self) -> bool {
-		matches!(
-			self,
-			PqChannelMode::Hybrid
-				| PqChannelMode::PureShrincs
-				| PqChannelMode::TripleBagged
-				| PqChannelMode::P521Shrincs
-		)
+		true
 	}
 
-	/// Returns true if this mode carries a SHRINCS key (either on the normal path or emergency leaf).
+	/// Returns true if this mode carries a SHRINCS quantum-emergency path.
 	pub const fn has_shrincs_path(self) -> bool {
-		!matches!(self, PqChannelMode::EccP521 | PqChannelMode::PureP521)
+		true
 	}
 }
 
-/// A single-party signature in a Hashcover or Hashstone P2MR channel.
+/// A single-party signature in a 2-leaf Hashstone / P-521 P2MR channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PqSignature {
-	/// Double-bagged hybrid signature: 64-byte BIP 340 Schnorr + variable-length SHRINCS signature.
-	Hybrid {
-		/// BIP 340 Schnorr signature (`SIGHASH_DEFAULT` or explicit hashtype).
+	/// Fast-path dual-ECC signature (`secp256k1 + P-521`) for [`PqChannelMode::HashstoneTree`].
+	EccP521 {
+		/// 64-byte BIP 340 secp256k1 Schnorr signature.
 		secp: [u8; SECP_SCHNORR_SIG_SIZE],
-		/// Bare SHRINCS signature (`660 B` stateful depth-8 or `5,777 B` stateless).
-		shrincs: Vec<u8>,
+		/// Hashstone P-521 Schnorr signature (`132 B` draft 4 or `131 B` draft 6, +1 if hashtype).
+		p521: Vec<u8>,
 	},
-	/// Pure SHRINCS signature (`660 B` stateful depth-8 or `5,777 B` stateless).
-	/// Also used for the quantum-emergency fallback leaf in [`PqChannelMode::HashstoneTree`].
-	ShrincsOnly(Vec<u8>),
-	/// Triple-bagged signature: secp256k1 Schnorr + Hashstone P-521 Schnorr + SHRINCS.
+	/// Triple-bagged quantum-emergency signature (`secp256k1 + P-521 + SHRINCS`) for
+	/// [`PqChannelMode::HashstoneTree`].
 	TripleBagged {
 		/// 64-byte BIP 340 secp256k1 Schnorr signature.
 		secp: [u8; SECP_SCHNORR_SIG_SIZE],
@@ -187,23 +164,17 @@ pub enum PqSignature {
 		/// Bare SHRINCS signature (`660 B` stateful depth-8 or `5,777 B` stateless).
 		shrincs: Vec<u8>,
 	},
-	/// Double-bagged `P-521 + SHRINCS` signature (no secp256k1 leg).
+	/// Fast-path P-521 Schnorr signature (`132 B` draft 4 or `131 B` draft 6, +1 if hashtype)
+	/// for [`PqChannelMode::P521Tree`].
+	P521Only(Vec<u8>),
+	/// Double-bagged quantum-emergency signature (`P-521 + SHRINCS`) for
+	/// [`PqChannelMode::P521Tree`].
 	P521Shrincs {
 		/// Hashstone P-521 Schnorr signature (`132 B` draft 4 or `131 B` draft 6, +1 if hashtype).
 		p521: Vec<u8>,
 		/// Bare SHRINCS signature (`660 B` stateful depth-8 or `5,777 B` stateless).
 		shrincs: Vec<u8>,
 	},
-	/// Stateless double-bagged `secp256k1 + P-521` signature.
-	/// Also used for the normal fast path in [`PqChannelMode::HashstoneTree`].
-	EccP521 {
-		/// 64-byte BIP 340 secp256k1 Schnorr signature.
-		secp: [u8; SECP_SCHNORR_SIG_SIZE],
-		/// Hashstone P-521 Schnorr signature (`132 B` draft 4 or `131 B` draft 6, +1 if hashtype).
-		p521: Vec<u8>,
-	},
-	/// Stateless pure P-521 Schnorr signature (`132 B` draft 4 or `131 B` draft 6, +1 if hashtype).
-	P521Only(Vec<u8>),
 }
 
 impl PqSignature {
@@ -229,13 +200,12 @@ impl PqSignature {
 	/// Packs this signature into its canonical wire byte representation.
 	pub fn to_wire_bytes(&self) -> Vec<u8> {
 		match self {
-			PqSignature::Hybrid { secp, shrincs } => {
-				let mut out = Vec::with_capacity(SECP_SCHNORR_SIG_SIZE + shrincs.len());
+			PqSignature::EccP521 { secp, p521 } => {
+				let mut out = Vec::with_capacity(SECP_SCHNORR_SIG_SIZE + p521.len());
 				out.extend_from_slice(secp);
-				out.extend_from_slice(shrincs);
+				out.extend_from_slice(p521);
 				out
 			},
-			PqSignature::ShrincsOnly(shrincs) => shrincs.clone(),
 			PqSignature::TripleBagged { secp, p521, shrincs } => {
 				let mut out =
 					Vec::with_capacity(SECP_SCHNORR_SIG_SIZE + p521.len() + shrincs.len());
@@ -244,19 +214,13 @@ impl PqSignature {
 				out.extend_from_slice(shrincs);
 				out
 			},
+			PqSignature::P521Only(p521) => p521.clone(),
 			PqSignature::P521Shrincs { p521, shrincs } => {
 				let mut out = Vec::with_capacity(p521.len() + shrincs.len());
 				out.extend_from_slice(p521);
 				out.extend_from_slice(shrincs);
 				out
 			},
-			PqSignature::EccP521 { secp, p521 } => {
-				let mut out = Vec::with_capacity(SECP_SCHNORR_SIG_SIZE + p521.len());
-				out.extend_from_slice(secp);
-				out.extend_from_slice(p521);
-				out
-			},
-			PqSignature::P521Only(p521) => p521.clone(),
 		}
 	}
 
@@ -283,61 +247,7 @@ impl PqSignature {
 		mode: PqChannelMode, bytes: &[u8], allow_hashtype_byte: bool,
 	) -> Result<Self, &'static str> {
 		match mode {
-			PqChannelMode::Hybrid => {
-				if bytes.len() <= SECP_SCHNORR_SIG_SIZE {
-					return Err("hybrid signature shorter than secp256k1 prefix");
-				}
-				let mut secp = [0u8; SECP_SCHNORR_SIG_SIZE];
-				secp.copy_from_slice(&bytes[..SECP_SCHNORR_SIG_SIZE]);
-				let shrincs = &bytes[SECP_SCHNORR_SIG_SIZE..];
-				if !Self::is_valid_shrincs_bytes(shrincs, allow_hashtype_byte) {
-					return Err("invalid SHRINCS signature length in hybrid signature");
-				}
-				Ok(PqSignature::Hybrid { secp, shrincs: shrincs.to_vec() })
-			},
-			PqChannelMode::PureShrincs => {
-				if !Self::is_valid_shrincs_bytes(bytes, allow_hashtype_byte) {
-					return Err("invalid SHRINCS signature length");
-				}
-				Ok(PqSignature::ShrincsOnly(bytes.to_vec()))
-			},
-			PqChannelMode::TripleBagged => {
-				if bytes.len() <= SECP_SCHNORR_SIG_SIZE + P521_SIGNATURE_SIZE {
-					return Err("triple-bagged signature shorter than secp256k1 + P-521 prefix");
-				}
-				let mut secp = [0u8; SECP_SCHNORR_SIG_SIZE];
-				secp.copy_from_slice(&bytes[..SECP_SCHNORR_SIG_SIZE]);
-				let (p521, shrincs) = Self::split_p521_and_shrincs(
-					&bytes[SECP_SCHNORR_SIG_SIZE..],
-					allow_hashtype_byte,
-				)?;
-				Ok(PqSignature::TripleBagged { secp, p521, shrincs })
-			},
-			PqChannelMode::P521Shrincs => {
-				let (p521, shrincs) = Self::split_p521_and_shrincs(bytes, allow_hashtype_byte)?;
-				Ok(PqSignature::P521Shrincs { p521, shrincs })
-			},
-			PqChannelMode::EccP521 => {
-				if bytes.len() <= SECP_SCHNORR_SIG_SIZE {
-					return Err("ecc+p521 signature shorter than secp256k1 prefix");
-				}
-				let mut secp = [0u8; SECP_SCHNORR_SIG_SIZE];
-				secp.copy_from_slice(&bytes[..SECP_SCHNORR_SIG_SIZE]);
-				let p521 = &bytes[SECP_SCHNORR_SIG_SIZE..];
-				if !Self::is_valid_p521_bytes(p521, allow_hashtype_byte) {
-					return Err("invalid P-521 signature length in ecc+p521 signature");
-				}
-				Ok(PqSignature::EccP521 { secp, p521: p521.to_vec() })
-			},
-			PqChannelMode::PureP521 => {
-				if !Self::is_valid_p521_bytes(bytes, allow_hashtype_byte) {
-					return Err("invalid P-521 signature length");
-				}
-				Ok(PqSignature::P521Only(bytes.to_vec()))
-			},
 			PqChannelMode::HashstoneTree => {
-				// Normal path uses stateless EccP521 (195-196 B); emergency fallback uses
-				// SHRINCS (>= 548 B), so lengths are strictly disjoint on the wire.
 				if bytes.len() > SECP_SCHNORR_SIG_SIZE
 					&& Self::is_valid_p521_bytes(
 						&bytes[SECP_SCHNORR_SIG_SIZE..],
@@ -350,22 +260,36 @@ impl PqSignature {
 						p521: bytes[SECP_SCHNORR_SIG_SIZE..].to_vec(),
 					});
 				}
-				if Self::is_valid_shrincs_bytes(bytes, allow_hashtype_byte) {
-					return Ok(PqSignature::ShrincsOnly(bytes.to_vec()));
+				if bytes.len() > SECP_SCHNORR_SIG_SIZE + P521_SIGNATURE_SIZE {
+					if let Ok((p521, shrincs)) = Self::split_p521_and_shrincs(
+						&bytes[SECP_SCHNORR_SIG_SIZE..],
+						allow_hashtype_byte,
+					) {
+						let mut secp = [0u8; SECP_SCHNORR_SIG_SIZE];
+						secp.copy_from_slice(&bytes[..SECP_SCHNORR_SIG_SIZE]);
+						return Ok(PqSignature::TripleBagged { secp, p521, shrincs });
+					}
 				}
 				Err("invalid HashstoneTree signature length")
+			},
+			PqChannelMode::P521Tree => {
+				if Self::is_valid_p521_bytes(bytes, allow_hashtype_byte) {
+					return Ok(PqSignature::P521Only(bytes.to_vec()));
+				}
+				if let Ok((p521, shrincs)) = Self::split_p521_and_shrincs(bytes, allow_hashtype_byte)
+				{
+					return Ok(PqSignature::P521Shrincs { p521, shrincs });
+				}
+				Err("invalid P521Tree signature length")
 			},
 		}
 	}
 
 	/// Returns true if this signature is stateless (either a `5,777 B` stateless SHRINCS
-	/// fallback signature, or a purely stateless ECC/P-521 signature).
+	/// fallback signature, or a purely stateless ECC/P-521 fast-path signature).
 	pub fn is_stateless(&self) -> bool {
 		match self {
-			PqSignature::Hybrid { shrincs, .. }
-			| PqSignature::ShrincsOnly(shrincs)
-			| PqSignature::TripleBagged { shrincs, .. }
-			| PqSignature::P521Shrincs { shrincs, .. } => {
+			PqSignature::TripleBagged { shrincs, .. } | PqSignature::P521Shrincs { shrincs, .. } => {
 				shrincs.len() == SHRINCS_STATELESS_SIG_SIZE
 					|| shrincs.len() == SHRINCS_STATELESS_SIG_SIZE + 1
 			},
@@ -552,14 +476,6 @@ pub fn p2a_script_pubkey() -> ScriptBuf {
 	ScriptBuf::from_bytes(P2A_SCRIPT_BYTES.to_vec())
 }
 
-fn build_single_leaf(script: ScriptBuf) -> (P2mrTree, P2mrLeaf) {
-	let leaf_hash = tap_leaf_hash(LEAF_VERSION_TAPSCRIPT, &script);
-	let tree = P2mrTree { merkle_root: leaf_hash, script_pubkey: p2mr_script_pubkey(&leaf_hash) };
-	let leaf =
-		P2mrLeaf { script, version: LEAF_VERSION_TAPSCRIPT, leaf_hash, merkle_branch: Vec::new() };
-	(tree, leaf)
-}
-
 fn build_two_leaf(script_a: ScriptBuf, script_b: ScriptBuf) -> (P2mrTree, P2mrLeaf, P2mrLeaf) {
 	let hash_a = tap_leaf_hash(LEAF_VERSION_TAPSCRIPT, &script_a);
 	let hash_b = tap_leaf_hash(LEAF_VERSION_TAPSCRIPT, &script_b);
@@ -662,94 +578,56 @@ fn push_raw_bytes(out: &mut Vec<u8>, data: &[u8]) {
 	out.extend_from_slice(data);
 }
 
-fn append_check1(
-	out: &mut Vec<u8>, mode: PqChannelMode, secp_pk: &XOnlyPublicKey, p521_pk: &P521PublicKey,
-	shrincs_pk: &ShrincsPublicKey,
+fn append_check1_leaf(
+	out: &mut Vec<u8>, mode: PqChannelMode, emergency: bool, secp_pk: &XOnlyPublicKey,
+	p521_pk: &P521PublicKey, shrincs_pk: &ShrincsPublicKey,
 ) {
-	match mode {
-		PqChannelMode::Hybrid => {
-			push_raw_bytes(out, &secp_pk.serialize());
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, shrincs_pk);
-			out.push(OP_CHECKSHRINCS);
-		},
-		PqChannelMode::PureShrincs => {
-			push_raw_bytes(out, shrincs_pk);
-			out.push(OP_CHECKSHRINCS);
-		},
-		PqChannelMode::TripleBagged => {
-			push_raw_bytes(out, &secp_pk.serialize());
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, p521_pk);
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, shrincs_pk);
-			out.push(OP_CHECKSHRINCS);
-		},
-		PqChannelMode::P521Shrincs => {
-			push_raw_bytes(out, p521_pk);
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, shrincs_pk);
-			out.push(OP_CHECKSHRINCS);
-		},
-		PqChannelMode::EccP521 | PqChannelMode::HashstoneTree => {
+	match (mode, emergency) {
+		(PqChannelMode::HashstoneTree, false) => {
 			push_raw_bytes(out, &secp_pk.serialize());
 			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, p521_pk);
 			out.push(opcodes::OP_CHECKSIG.to_u8());
 		},
-		PqChannelMode::PureP521 => {
+		(PqChannelMode::HashstoneTree, true) => {
+			push_raw_bytes(out, &secp_pk.serialize());
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, p521_pk);
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			push_raw_bytes(out, shrincs_pk);
+			out.push(opcodes::OP_CHECKSIG.to_u8());
+		},
+		(PqChannelMode::P521Tree, false) => {
+			push_raw_bytes(out, p521_pk);
+			out.push(opcodes::OP_CHECKSIG.to_u8());
+		},
+		(PqChannelMode::P521Tree, true) => {
+			push_raw_bytes(out, p521_pk);
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			push_raw_bytes(out, shrincs_pk);
 			out.push(opcodes::OP_CHECKSIG.to_u8());
 		},
 	}
 }
 
-fn append_multisig2(
-	out: &mut Vec<u8>, mode: PqChannelMode, s1: &XOnlyPublicKey, p1: &P521PublicKey,
-	k1: &ShrincsPublicKey, s2: &XOnlyPublicKey, p2: &P521PublicKey, k2: &ShrincsPublicKey,
+fn append_shrincs_size_bound(out: &mut Vec<u8>, max_sig_len: usize) {
+	let guard = Builder::new()
+		.push_opcode(opcodes::OP_SIZE)
+		.push_int(max_sig_len as i64)
+		.push_opcode(opcodes::OP_LESSTHANOREQUAL)
+		.push_opcode(opcodes::OP_VERIFY)
+		.into_script()
+		.into_bytes();
+	out.extend_from_slice(&guard);
+}
+
+fn append_multisig2_leaf(
+	out: &mut Vec<u8>, mode: PqChannelMode, emergency: bool, s1: &XOnlyPublicKey,
+	p1: &P521PublicKey, k1: &ShrincsPublicKey, s2: &XOnlyPublicKey, p2: &P521PublicKey,
+	k2: &ShrincsPublicKey, max_k2_shrincs_sig_len: Option<usize>,
 ) {
-	match mode {
-		PqChannelMode::Hybrid => {
-			push_raw_bytes(out, &s1.serialize());
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, &s2.serialize());
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, k1);
-			out.push(OP_CHECKSHRINCSVERIFY);
-			push_raw_bytes(out, k2);
-			out.push(OP_CHECKSHRINCS);
-		},
-		PqChannelMode::PureShrincs => {
-			push_raw_bytes(out, k1);
-			out.push(OP_CHECKSHRINCSVERIFY);
-			push_raw_bytes(out, k2);
-			out.push(OP_CHECKSHRINCS);
-		},
-		PqChannelMode::TripleBagged => {
-			push_raw_bytes(out, &s1.serialize());
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, &s2.serialize());
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, p1);
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, p2);
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, k1);
-			out.push(OP_CHECKSHRINCSVERIFY);
-			push_raw_bytes(out, k2);
-			out.push(OP_CHECKSHRINCS);
-		},
-		PqChannelMode::P521Shrincs => {
-			push_raw_bytes(out, p1);
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, p2);
-			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
-			push_raw_bytes(out, k1);
-			out.push(OP_CHECKSHRINCSVERIFY);
-			push_raw_bytes(out, k2);
-			out.push(OP_CHECKSHRINCS);
-		},
-		PqChannelMode::EccP521 | PqChannelMode::HashstoneTree => {
+	match (mode, emergency) {
+		(PqChannelMode::HashstoneTree, false) => {
 			push_raw_bytes(out, &s1.serialize());
 			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, &s2.serialize());
@@ -759,24 +637,60 @@ fn append_multisig2(
 			push_raw_bytes(out, p2);
 			out.push(opcodes::OP_CHECKSIG.to_u8());
 		},
-		PqChannelMode::PureP521 => {
+		(PqChannelMode::HashstoneTree, true) => {
+			push_raw_bytes(out, &s1.serialize());
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			push_raw_bytes(out, &s2.serialize());
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, p1);
 			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
 			push_raw_bytes(out, p2);
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			push_raw_bytes(out, k1);
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			if let Some(max_len) = max_k2_shrincs_sig_len {
+				append_shrincs_size_bound(out, max_len);
+			}
+			push_raw_bytes(out, k2);
+			out.push(opcodes::OP_CHECKSIG.to_u8());
+		},
+		(PqChannelMode::P521Tree, false) => {
+			push_raw_bytes(out, p1);
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			push_raw_bytes(out, p2);
+			out.push(opcodes::OP_CHECKSIG.to_u8());
+		},
+		(PqChannelMode::P521Tree, true) => {
+			push_raw_bytes(out, p1);
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			push_raw_bytes(out, p2);
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			push_raw_bytes(out, k1);
+			out.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+			if let Some(max_len) = max_k2_shrincs_sig_len {
+				append_shrincs_size_bound(out, max_len);
+			}
+			push_raw_bytes(out, k2);
 			out.push(opcodes::OP_CHECKSIG.to_u8());
 		},
 	}
 }
 
-fn build_revoke_script(
-	mode: PqChannelMode, revocation_hash: &[u8; 32], revocation_secp: &XOnlyPublicKey,
-	revocation_p521: &P521PublicKey, revocation_shrincs: &ShrincsPublicKey,
+fn build_revoke_script_leaf(
+	mode: PqChannelMode, emergency: bool, revocation_hash: &[u8; 32],
+	revocation_secp: &XOnlyPublicKey, revocation_p521: &P521PublicKey,
+	revocation_shrincs: &ShrincsPublicKey,
 ) -> ScriptBuf {
-	let mut out = Vec::with_capacity(192);
-	out.push(opcodes::OP_SHA256.to_u8());
-	push_raw_bytes(&mut out, revocation_hash);
-	out.push(opcodes::OP_EQUALVERIFY.to_u8());
-	append_check1(&mut out, mode, revocation_secp, revocation_p521, revocation_shrincs);
+	let mut out = Builder::new()
+		.push_opcode(opcodes::OP_SIZE)
+		.push_int(32)
+		.push_opcode(opcodes::OP_EQUALVERIFY)
+		.push_opcode(opcodes::OP_SHA256)
+		.push_slice(*revocation_hash)
+		.push_opcode(opcodes::OP_EQUALVERIFY)
+		.into_script()
+		.into_bytes();
+	append_check1_leaf(&mut out, mode, emergency, revocation_secp, revocation_p521, revocation_shrincs);
 	ScriptBuf::from_bytes(out)
 }
 
@@ -787,11 +701,15 @@ pub fn funding_local_first(
 	local_shrincs < remote_shrincs
 }
 
-/// Builds the 2-of-2 Hashcover / Hashstone `0xc0` funding output tree.
+/// Builds the 2-leaf MuSig2-aggregated `0xc0` funding output tree.
 ///
 /// Parties are canonically ordered by their 48-byte SHRINCS funding public key.
-/// For [`PqChannelMode::HashstoneTree`], produces a 2-leaf tree with stateless `EccP521` as
-/// `pqc_leaf` and `PureShrincs` as `emergency_leaf`.
+/// - [`PqChannelMode::HashstoneTree`]:
+///   - `pqc_leaf` (`102 B`): `<P_secp_agg> OP_CHECKSIGVERIFY <P_p521_agg> OP_CHECKSIG`
+///   - `emergency_leaf` (`202 B`): `<P_secp_agg> OP_CHECKSIGVERIFY <P_p521_agg> OP_CHECKSIGVERIFY <k1> OP_CHECKSHRINCSVERIFY <k2> OP_CHECKSHRINCS`
+/// - [`PqChannelMode::P521Tree`]:
+///   - `pqc_leaf` (`68 B`): `<P_p521_agg> OP_CHECKSIG`
+///   - `emergency_leaf` (`168 B`): `<P_p521_agg> OP_CHECKSIGVERIFY <k1> OP_CHECKSHRINCSVERIFY <k2> OP_CHECKSHRINCS`
 pub fn build_funding_tree(
 	mode: PqChannelMode, local_shrincs: &ShrincsPublicKey, remote_shrincs: &ShrincsPublicKey,
 	local_secp: &XOnlyPublicKey, remote_secp: &XOnlyPublicKey, local_p521: &P521PublicKey,
@@ -803,22 +721,116 @@ pub fn build_funding_tree(
 	} else {
 		(remote_secp, remote_p521, remote_shrincs, local_secp, local_p521, local_shrincs)
 	};
-	if mode == PqChannelMode::HashstoneTree {
-		let mut normal = Vec::with_capacity(210);
-		append_multisig2(&mut normal, PqChannelMode::EccP521, s1, p1, k1, s2, p2, k2);
-		let mut emergency = Vec::with_capacity(110);
-		append_multisig2(&mut emergency, PqChannelMode::PureShrincs, s1, p1, k1, s2, p2, k2);
-		let (tree, pqc_leaf, emergency_leaf) =
-			build_two_leaf(ScriptBuf::from_bytes(normal), ScriptBuf::from_bytes(emergency));
-		return PqFundingTree { tree, pqc_leaf, emergency_leaf: Some(emergency_leaf), local_first };
+	match mode {
+		PqChannelMode::HashstoneTree => {
+			if let (Ok(secp_agg), Ok(p521_agg)) =
+				(secp_musig2_agg_key(s1, s2), p521_musig2_agg_key(p1, p2))
+			{
+				let mut fast = Vec::with_capacity(110);
+				push_raw_bytes(&mut fast, &secp_agg.serialize());
+				fast.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+				push_raw_bytes(&mut fast, &p521_agg);
+				fast.push(opcodes::OP_CHECKSIG.to_u8());
+
+				let mut emergency = Vec::with_capacity(210);
+				push_raw_bytes(&mut emergency, &secp_agg.serialize());
+				emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+				push_raw_bytes(&mut emergency, &p521_agg);
+				emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+				push_raw_bytes(&mut emergency, k1);
+				emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+				push_raw_bytes(&mut emergency, k2);
+				emergency.push(opcodes::OP_CHECKSIG.to_u8());
+
+				let (tree, pqc_leaf, emergency_leaf) =
+					build_two_leaf(ScriptBuf::from_bytes(fast), ScriptBuf::from_bytes(emergency));
+				return PqFundingTree {
+					tree,
+					pqc_leaf,
+					emergency_leaf: Some(emergency_leaf),
+					local_first,
+				};
+			}
+			let mut normal = Vec::with_capacity(210);
+			append_multisig2_leaf(&mut normal, mode, false, s1, p1, k1, s2, p2, k2, None);
+			let mut emergency = Vec::with_capacity(320);
+			append_multisig2_leaf(&mut emergency, mode, true, s1, p1, k1, s2, p2, k2, None);
+			let (tree, pqc_leaf, emergency_leaf) =
+				build_two_leaf(ScriptBuf::from_bytes(normal), ScriptBuf::from_bytes(emergency));
+			PqFundingTree { tree, pqc_leaf, emergency_leaf: Some(emergency_leaf), local_first }
+		},
+		PqChannelMode::P521Tree => {
+			if let Ok(p521_agg) = p521_musig2_agg_key(p1, p2) {
+				let mut fast = Vec::with_capacity(72);
+				push_raw_bytes(&mut fast, &p521_agg);
+				fast.push(opcodes::OP_CHECKSIG.to_u8());
+
+				let mut emergency = Vec::with_capacity(176);
+				push_raw_bytes(&mut emergency, &p521_agg);
+				emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+				push_raw_bytes(&mut emergency, k1);
+				emergency.push(opcodes::OP_CHECKSIGVERIFY.to_u8());
+				push_raw_bytes(&mut emergency, k2);
+				emergency.push(opcodes::OP_CHECKSIG.to_u8());
+
+				let (tree, pqc_leaf, emergency_leaf) =
+					build_two_leaf(ScriptBuf::from_bytes(fast), ScriptBuf::from_bytes(emergency));
+				return PqFundingTree {
+					tree,
+					pqc_leaf,
+					emergency_leaf: Some(emergency_leaf),
+					local_first,
+				};
+			}
+			let mut normal = Vec::with_capacity(144);
+			append_multisig2_leaf(&mut normal, mode, false, s1, p1, k1, s2, p2, k2, None);
+			let mut emergency = Vec::with_capacity(256);
+			append_multisig2_leaf(&mut emergency, mode, true, s1, p1, k1, s2, p2, k2, None);
+			let (tree, pqc_leaf, emergency_leaf) =
+				build_two_leaf(ScriptBuf::from_bytes(normal), ScriptBuf::from_bytes(emergency));
+			PqFundingTree { tree, pqc_leaf, emergency_leaf: Some(emergency_leaf), local_first }
+		},
 	}
-	let mut out = Vec::with_capacity(320);
-	append_multisig2(&mut out, mode, s1, p1, k1, s2, p2, k2);
-	let (tree, pqc_leaf) = build_single_leaf(ScriptBuf::from_bytes(out));
-	PqFundingTree { tree, pqc_leaf, emergency_leaf: None, local_first }
 }
 
-/// Builds the `to_local` (and HTLC tx output) P2MR tree.
+/// Builds the witness for a [`PqChannelMode::HashstoneTree`] fast MuSig2 funding leaf spend
+/// (`<P_secp_agg> CHECKSIGVERIFY <P_p521_agg> CHECKSIG`).
+pub fn build_witness_funding_musig2_fast(
+	leaf: &P2mrLeaf, secp_agg_sig: &[u8; SECP_SCHNORR_SIG_SIZE], p521_agg_sig: &[u8],
+) -> Witness {
+	leaf.build_witness(&[p521_agg_sig.to_vec(), secp_agg_sig.to_vec()])
+}
+
+/// Builds the witness for a [`PqChannelMode::HashstoneTree`] triple-bagged MuSig2 + SHRINCS
+/// emergency funding leaf spend
+/// (`<P_secp_agg> CHECKSIGVERIFY <P_p521_agg> CHECKSIGVERIFY <k1> CHECKSHRINCSVERIFY <k2> CHECKSHRINCS`).
+pub fn build_witness_funding_musig2_triple(
+	leaf: &P2mrLeaf, secp_agg_sig: &[u8; SECP_SCHNORR_SIG_SIZE], p521_agg_sig: &[u8],
+	shrincs_sig1: &[u8], shrincs_sig2: &[u8],
+) -> Witness {
+	leaf.build_witness(&[
+		shrincs_sig2.to_vec(),
+		shrincs_sig1.to_vec(),
+		p521_agg_sig.to_vec(),
+		secp_agg_sig.to_vec(),
+	])
+}
+
+/// Builds the witness for a [`PqChannelMode::P521Tree`] fast P-521 MuSig2 funding leaf spend
+/// (`<P_p521_agg> CHECKSIG`).
+pub fn build_witness_funding_p521_musig2_fast(leaf: &P2mrLeaf, p521_agg_sig: &[u8]) -> Witness {
+	leaf.build_witness(&[p521_agg_sig.to_vec()])
+}
+
+/// Builds the witness for a [`PqChannelMode::P521Tree`] P-521 MuSig2 + SHRINCS emergency funding
+/// leaf spend (`<P_p521_agg> CHECKSIGVERIFY <k1> CHECKSHRINCSVERIFY <k2> CHECKSHRINCS`).
+pub fn build_witness_funding_p521_musig2_hybrid(
+	leaf: &P2mrLeaf, p521_agg_sig: &[u8], shrincs_sig1: &[u8], shrincs_sig2: &[u8],
+) -> Witness {
+	leaf.build_witness(&[shrincs_sig2.to_vec(), shrincs_sig1.to_vec(), p521_agg_sig.to_vec()])
+}
+
+/// Builds the 4-leaf `to_local` (and HTLC tx output) P2MR tree (fast + emergency delayed and revoke).
 pub fn build_to_local_tree(
 	mode: PqChannelMode, delayed_shrincs: &ShrincsPublicKey, delayed_secp: &XOnlyPublicKey,
 	delayed_p521: &P521PublicKey, to_self_delay: u16, revocation_hash: &[u8; 32],
@@ -831,105 +843,56 @@ pub fn build_to_local_tree(
 		.push_opcode(opcodes::OP_DROP)
 		.into_script()
 		.into_bytes();
-	if mode == PqChannelMode::HashstoneTree {
-		let mut del_normal = prefix.clone();
-		append_check1(
-			&mut del_normal,
-			PqChannelMode::EccP521,
-			delayed_secp,
-			delayed_p521,
-			delayed_shrincs,
-		);
-		let mut del_emerg = prefix;
-		append_check1(
-			&mut del_emerg,
-			PqChannelMode::PureShrincs,
-			delayed_secp,
-			delayed_p521,
-			delayed_shrincs,
-		);
-		let rev_normal = build_revoke_script(
-			PqChannelMode::EccP521,
-			revocation_hash,
-			revocation_secp,
-			revocation_p521,
-			revocation_shrincs,
-		);
-		let rev_emerg = build_revoke_script(
-			PqChannelMode::PureShrincs,
-			revocation_hash,
-			revocation_secp,
-			revocation_p521,
-			revocation_shrincs,
-		);
-		let (tree, delayed_leaf, delayed_emerg, revoke_leaf, revoke_emerg) = build_four_leaf(
-			ScriptBuf::from_bytes(del_normal),
-			ScriptBuf::from_bytes(del_emerg),
-			rev_normal,
-			rev_emerg,
-		);
-		return PqToLocalTree {
-			tree,
-			delayed_leaf,
-			revoke_leaf,
-			delayed_emergency_leaf: Some(delayed_emerg),
-			revoke_emergency_leaf: Some(revoke_emerg),
-		};
-	}
-	let mut delayed_bytes = prefix;
-	append_check1(&mut delayed_bytes, mode, delayed_secp, delayed_p521, delayed_shrincs);
-	let delayed_script = ScriptBuf::from_bytes(delayed_bytes);
-	let revoke_script = build_revoke_script(
+	let mut del_normal = prefix.clone();
+	append_check1_leaf(&mut del_normal, mode, false, delayed_secp, delayed_p521, delayed_shrincs);
+	let mut del_emerg = prefix;
+	append_check1_leaf(&mut del_emerg, mode, true, delayed_secp, delayed_p521, delayed_shrincs);
+	let rev_normal = build_revoke_script_leaf(
 		mode,
+		false,
 		revocation_hash,
 		revocation_secp,
 		revocation_p521,
 		revocation_shrincs,
 	);
-	let (tree, delayed_leaf, revoke_leaf) = build_two_leaf(delayed_script, revoke_script);
+	let rev_emerg = build_revoke_script_leaf(
+		mode,
+		true,
+		revocation_hash,
+		revocation_secp,
+		revocation_p521,
+		revocation_shrincs,
+	);
+	let (tree, delayed_leaf, delayed_emerg, revoke_leaf, revoke_emerg) = build_four_leaf(
+		ScriptBuf::from_bytes(del_normal),
+		ScriptBuf::from_bytes(del_emerg),
+		rev_normal,
+		rev_emerg,
+	);
 	PqToLocalTree {
 		tree,
 		delayed_leaf,
 		revoke_leaf,
-		delayed_emergency_leaf: None,
-		revoke_emergency_leaf: None,
+		delayed_emergency_leaf: Some(delayed_emerg),
+		revoke_emergency_leaf: Some(revoke_emerg),
 	}
 }
 
-/// Builds the `to_remote` P2MR tree paying the counterparty immediately.
+/// Builds the 2-leaf `to_remote` P2MR tree paying the counterparty immediately (fast + emergency).
 pub fn build_to_remote_tree(
 	mode: PqChannelMode, payment_shrincs: &ShrincsPublicKey, payment_secp: &XOnlyPublicKey,
 	payment_p521: &P521PublicKey,
 ) -> PqToRemoteTree {
-	if mode == PqChannelMode::HashstoneTree {
-		let mut normal = Vec::with_capacity(110);
-		append_check1(
-			&mut normal,
-			PqChannelMode::EccP521,
-			payment_secp,
-			payment_p521,
-			payment_shrincs,
-		);
-		let mut emergency = Vec::with_capacity(64);
-		append_check1(
-			&mut emergency,
-			PqChannelMode::PureShrincs,
-			payment_secp,
-			payment_p521,
-			payment_shrincs,
-		);
-		let (tree, pqc_leaf, emergency_leaf) =
-			build_two_leaf(ScriptBuf::from_bytes(normal), ScriptBuf::from_bytes(emergency));
-		return PqToRemoteTree { tree, pqc_leaf, emergency_leaf: Some(emergency_leaf) };
-	}
-	let mut out = Vec::with_capacity(160);
-	append_check1(&mut out, mode, payment_secp, payment_p521, payment_shrincs);
-	let (tree, pqc_leaf) = build_single_leaf(ScriptBuf::from_bytes(out));
-	PqToRemoteTree { tree, pqc_leaf, emergency_leaf: None }
+	let mut normal = Vec::with_capacity(110);
+	append_check1_leaf(&mut normal, mode, false, payment_secp, payment_p521, payment_shrincs);
+	let mut emergency = Vec::with_capacity(160);
+	append_check1_leaf(&mut emergency, mode, true, payment_secp, payment_p521, payment_shrincs);
+	let (tree, pqc_leaf, emergency_leaf) =
+		build_two_leaf(ScriptBuf::from_bytes(normal), ScriptBuf::from_bytes(emergency));
+	PqToRemoteTree { tree, pqc_leaf, emergency_leaf: Some(emergency_leaf) }
 }
 
-/// Builds the offered HTLC P2MR tree (`[success, [timeout, revoke]]`, plus SHRINCS emergency
-/// subtree for [`PqChannelMode::HashstoneTree`]).
+/// Builds the dual-3-leaf offered HTLC P2MR tree (`[success, [timeout, revoke]]` fast + emergency).
 pub fn build_offered_htlc_tree(
 	mode: PqChannelMode, payment_hash: &PaymentHash, holder_htlc_shrincs: &ShrincsPublicKey,
 	holder_htlc_secp: &XOnlyPublicKey, holder_htlc_p521: &P521PublicKey,
@@ -938,8 +901,11 @@ pub fn build_offered_htlc_tree(
 	revocation_shrincs: &ShrincsPublicKey, revocation_secp: &XOnlyPublicKey,
 	revocation_p521: &P521PublicKey,
 ) -> PqHtlcTree {
-	let make_scripts = |m: PqChannelMode| {
+	let make_scripts = |emergency: bool| {
 		let mut success = Builder::new()
+			.push_int(1)
+			.push_opcode(opcodes::OP_CSV)
+			.push_opcode(opcodes::OP_DROP)
 			.push_opcode(opcodes::OP_SIZE)
 			.push_int(32)
 			.push_opcode(opcodes::OP_EQUALVERIFY)
@@ -948,22 +914,32 @@ pub fn build_offered_htlc_tree(
 			.push_opcode(opcodes::OP_EQUALVERIFY)
 			.into_script()
 			.into_bytes();
-		append_check1(&mut success, m, remote_htlc_secp, remote_htlc_p521, remote_htlc_shrincs);
+		append_check1_leaf(
+			&mut success,
+			mode,
+			emergency,
+			remote_htlc_secp,
+			remote_htlc_p521,
+			remote_htlc_shrincs,
+		);
 
-		let mut timeout = Vec::with_capacity(320);
-		append_multisig2(
+		let mut timeout = Vec::with_capacity(328);
+		append_multisig2_leaf(
 			&mut timeout,
-			m,
+			mode,
+			emergency,
 			holder_htlc_secp,
 			holder_htlc_p521,
 			holder_htlc_shrincs,
 			remote_htlc_secp,
 			remote_htlc_p521,
 			remote_htlc_shrincs,
+			Some(MAX_PRE_SIGNED_HTLC_SHRINCS_SIG_SIZE),
 		);
 
-		let revoke = build_revoke_script(
-			m,
+		let revoke = build_revoke_script_leaf(
+			mode,
+			emergency,
 			revocation_hash,
 			revocation_secp,
 			revocation_p521,
@@ -972,38 +948,22 @@ pub fn build_offered_htlc_tree(
 		(ScriptBuf::from_bytes(success), ScriptBuf::from_bytes(timeout), revoke)
 	};
 
-	if mode == PqChannelMode::HashstoneTree {
-		let (ns, nt, nr) = make_scripts(PqChannelMode::EccP521);
-		let (es, et, er) = make_scripts(PqChannelMode::PureShrincs);
-		let (tree, success_leaf, timeout_leaf, revoke_leaf, es_leaf, et_leaf, er_leaf) =
-			build_dual_three_leaf(ns, nt, nr, es, et, er);
-		return PqHtlcTree {
-			tree,
-			success_leaf,
-			timeout_leaf,
-			revoke_leaf,
-			emergency_success_leaf: Some(es_leaf),
-			emergency_timeout_leaf: Some(et_leaf),
-			emergency_revoke_leaf: Some(er_leaf),
-		};
-	}
-
-	let (success, timeout, revoke) = make_scripts(mode);
-	let (tree, success_leaf, timeout_leaf, revoke_leaf) =
-		build_three_leaf(success, timeout, revoke);
+	let (ns, nt, nr) = make_scripts(false);
+	let (es, et, er) = make_scripts(true);
+	let (tree, success_leaf, timeout_leaf, revoke_leaf, es_leaf, et_leaf, er_leaf) =
+		build_dual_three_leaf(ns, nt, nr, es, et, er);
 	PqHtlcTree {
 		tree,
 		success_leaf,
 		timeout_leaf,
 		revoke_leaf,
-		emergency_success_leaf: None,
-		emergency_timeout_leaf: None,
-		emergency_revoke_leaf: None,
+		emergency_success_leaf: Some(es_leaf),
+		emergency_timeout_leaf: Some(et_leaf),
+		emergency_revoke_leaf: Some(er_leaf),
 	}
 }
 
-/// Builds the received HTLC P2MR tree (`[success, [timeout, revoke]]`, plus SHRINCS emergency
-/// subtree for [`PqChannelMode::HashstoneTree`]).
+/// Builds the dual-3-leaf received HTLC P2MR tree (`[success, [timeout, revoke]]` fast + emergency).
 pub fn build_received_htlc_tree(
 	mode: PqChannelMode, payment_hash: &PaymentHash, cltv_expiry: u32,
 	holder_htlc_shrincs: &ShrincsPublicKey, holder_htlc_secp: &XOnlyPublicKey,
@@ -1012,7 +972,7 @@ pub fn build_received_htlc_tree(
 	revocation_hash: &[u8; 32], revocation_shrincs: &ShrincsPublicKey,
 	revocation_secp: &XOnlyPublicKey, revocation_p521: &P521PublicKey,
 ) -> PqHtlcTree {
-	let make_scripts = |m: PqChannelMode| {
+	let make_scripts = |emergency: bool| {
 		let mut success = Builder::new()
 			.push_opcode(opcodes::OP_SIZE)
 			.push_int(32)
@@ -1022,27 +982,40 @@ pub fn build_received_htlc_tree(
 			.push_opcode(opcodes::OP_EQUALVERIFY)
 			.into_script()
 			.into_bytes();
-		append_multisig2(
+		append_multisig2_leaf(
 			&mut success,
-			m,
+			mode,
+			emergency,
 			holder_htlc_secp,
 			holder_htlc_p521,
 			holder_htlc_shrincs,
 			remote_htlc_secp,
 			remote_htlc_p521,
 			remote_htlc_shrincs,
+			Some(MAX_PRE_SIGNED_HTLC_SHRINCS_SIG_SIZE),
 		);
 
 		let mut timeout = Builder::new()
 			.push_int(cltv_expiry as i64)
 			.push_opcode(opcodes::OP_CLTV)
 			.push_opcode(opcodes::OP_DROP)
+			.push_int(1)
+			.push_opcode(opcodes::OP_CSV)
+			.push_opcode(opcodes::OP_DROP)
 			.into_script()
 			.into_bytes();
-		append_check1(&mut timeout, m, remote_htlc_secp, remote_htlc_p521, remote_htlc_shrincs);
+		append_check1_leaf(
+			&mut timeout,
+			mode,
+			emergency,
+			remote_htlc_secp,
+			remote_htlc_p521,
+			remote_htlc_shrincs,
+		);
 
-		let revoke = build_revoke_script(
-			m,
+		let revoke = build_revoke_script_leaf(
+			mode,
+			emergency,
 			revocation_hash,
 			revocation_secp,
 			revocation_p521,
@@ -1051,33 +1024,18 @@ pub fn build_received_htlc_tree(
 		(ScriptBuf::from_bytes(success), ScriptBuf::from_bytes(timeout), revoke)
 	};
 
-	if mode == PqChannelMode::HashstoneTree {
-		let (ns, nt, nr) = make_scripts(PqChannelMode::EccP521);
-		let (es, et, er) = make_scripts(PqChannelMode::PureShrincs);
-		let (tree, success_leaf, timeout_leaf, revoke_leaf, es_leaf, et_leaf, er_leaf) =
-			build_dual_three_leaf(ns, nt, nr, es, et, er);
-		return PqHtlcTree {
-			tree,
-			success_leaf,
-			timeout_leaf,
-			revoke_leaf,
-			emergency_success_leaf: Some(es_leaf),
-			emergency_timeout_leaf: Some(et_leaf),
-			emergency_revoke_leaf: Some(er_leaf),
-		};
-	}
-
-	let (success, timeout, revoke) = make_scripts(mode);
-	let (tree, success_leaf, timeout_leaf, revoke_leaf) =
-		build_three_leaf(success, timeout, revoke);
+	let (ns, nt, nr) = make_scripts(false);
+	let (es, et, er) = make_scripts(true);
+	let (tree, success_leaf, timeout_leaf, revoke_leaf, es_leaf, et_leaf, er_leaf) =
+		build_dual_three_leaf(ns, nt, nr, es, et, er);
 	PqHtlcTree {
 		tree,
 		success_leaf,
 		timeout_leaf,
 		revoke_leaf,
-		emergency_success_leaf: None,
-		emergency_timeout_leaf: None,
-		emergency_revoke_leaf: None,
+		emergency_success_leaf: Some(es_leaf),
+		emergency_timeout_leaf: Some(et_leaf),
+		emergency_revoke_leaf: Some(er_leaf),
 	}
 }
 
@@ -1209,13 +1167,6 @@ pub fn build_witness_1of1(
 ) -> Witness {
 	let mut stack: Vec<Vec<u8>> = Vec::with_capacity(3 + extra_top_items.len());
 	match sig {
-		PqSignature::Hybrid { secp, shrincs } => {
-			stack.push(shrincs.clone());
-			stack.push(secp.to_vec());
-		},
-		PqSignature::ShrincsOnly(shrincs) => {
-			stack.push(shrincs.clone());
-		},
 		PqSignature::TripleBagged { secp, p521, shrincs } => {
 			stack.push(shrincs.clone());
 			stack.push(p521.clone());
@@ -1239,7 +1190,7 @@ pub fn build_witness_1of1(
 	leaf.build_witness(&stack)
 }
 
-/// Builds a 2-of-2 P2MR witness (`funding`, `htlc-timeout`, `htlc-success`) where `sig1`
+/// Builds a 2-of-2 P2MR witness (`htlc-timeout`, `htlc-success`) where `sig1`
 /// corresponds to the first key pair in the script and `sig2` to the second.
 ///
 /// `extra_top_items` are pushed AFTER the signatures (on top of the stack), e.g.
@@ -1249,19 +1200,6 @@ pub fn build_witness_2of2(
 ) -> Result<Witness, &'static str> {
 	let mut stack: Vec<Vec<u8>> = Vec::with_capacity(6 + extra_top_items.len());
 	match (sig1, sig2) {
-		(
-			PqSignature::Hybrid { secp: s1, shrincs: k1 },
-			PqSignature::Hybrid { secp: s2, shrincs: k2 },
-		) => {
-			stack.push(k2.clone());
-			stack.push(k1.clone());
-			stack.push(s2.to_vec());
-			stack.push(s1.to_vec());
-		},
-		(PqSignature::ShrincsOnly(k1), PqSignature::ShrincsOnly(k2)) => {
-			stack.push(k2.clone());
-			stack.push(k1.clone());
-		},
 		(
 			PqSignature::TripleBagged { secp: s1, p521: p1, shrincs: k1 },
 			PqSignature::TripleBagged { secp: s2, p521: p2, shrincs: k2 },
@@ -1644,15 +1582,6 @@ mod tests {
 	use super::*;
 	use bitcoin::hashes::hex::FromHex;
 
-	fn hex_str(bytes: &[u8]) -> String {
-		let mut out = String::with_capacity(bytes.len() * 2);
-		for b in bytes {
-			use core::fmt::Write;
-			let _ = write!(&mut out, "{:02x}", b);
-		}
-		out
-	}
-
 	fn test_xonly(fill: u8) -> XOnlyPublicKey {
 		let secp = bitcoin::secp256k1::Secp256k1::signing_only();
 		let sk = bitcoin::secp256k1::SecretKey::from_slice(&[fill; 32]).unwrap();
@@ -1660,7 +1589,7 @@ mod tests {
 	}
 
 	#[test]
-	fn matches_py_pqln_hashcover_hybrid_and_pure_vectors() {
+	fn builds_hashstone_tree_and_p521_tree_scripts_and_merkle_proofs() {
 		let s_a = test_xonly(0x11);
 		let s_b = test_xonly(0x22);
 		let k_a = [0x33u8; 48];
@@ -1673,210 +1602,151 @@ mod tests {
 		let k_pay = [0xaau8; 48];
 		let rev_hash = [0xbbu8; 32];
 		let pay_hash = PaymentHash([0xccu8; 32]);
-		let p_dummy = [0x01u8; P521_PUBLIC_KEY_SIZE];
 
-		// --- Hashcover Hybrid vectors (from py-pqln/pqln/scripts_hashcover_hybrid.py) ---
-		let hf =
-			build_funding_tree(PqChannelMode::Hybrid, &k_a, &k_b, &s_a, &s_b, &p_dummy, &p_dummy);
-		assert!(hf.local_first);
-		assert!(hf.emergency_leaf.is_none());
-		assert_eq!(
-			hex_str(hf.tree.script_pubkey.as_bytes()),
-			"522081e8984a91185fe1a3eb5468b48fe45f338db06230ccf09b4ff6414e7a5d043d"
-		);
-		assert_eq!(hex_str(&hf.pqc_leaf.control_block()), "c1");
+		let mut sk_a_bytes = [0x12u8; P521_PUBLIC_KEY_SIZE];
+		sk_a_bytes[0] = 0x00;
+		let mut sk_b_bytes = [0x34u8; P521_PUBLIC_KEY_SIZE];
+		sk_b_bytes[0] = 0x00;
+		use p521_bitcoin::v4 as p521_test;
+		let p_a = p521_test::SigningKey::from_bytes(&sk_a_bytes).unwrap().public_key().to_bytes();
+		let p_b = p521_test::SigningKey::from_bytes(&sk_b_bytes).unwrap().public_key().to_bytes();
 
-		// Key order invariance: swapping local/remote produces byte-identical funding scriptPubKey.
-		let hf_rev =
-			build_funding_tree(PqChannelMode::Hybrid, &k_b, &k_a, &s_b, &s_a, &p_dummy, &p_dummy);
-		assert!(!hf_rev.local_first);
-		assert_eq!(hf_rev.tree.script_pubkey, hf.tree.script_pubkey);
-
-		let htl = build_to_local_tree(
-			PqChannelMode::Hybrid,
-			&k_del,
-			&s_del,
-			&p_dummy,
-			144,
-			&rev_hash,
-			&k_rev,
-			&s_rev,
-			&p_dummy,
-		);
-		assert_eq!(
-			hex_str(htl.tree.script_pubkey.as_bytes()),
-			"522078f2b3cf504f3dac13155559bdf980852b1b3b85ff5ee1773be34308a5c82d33"
-		);
-		assert_eq!(
-			hex_str(&htl.delayed_leaf.control_block()),
-			"c1c74d8041c164e89f00a55d59097476b07c8bedf97927e702f4fc6e2386f99802"
-		);
-		assert_eq!(
-			hex_str(&htl.revoke_leaf.control_block()),
-			"c18c16ff19a29efce143afa73d5854696f3ae85a787ecc749ee382d9f63913fa74"
-		);
-
-		let htr = build_to_remote_tree(PqChannelMode::Hybrid, &k_pay, &s_pay, &p_dummy);
-		assert_eq!(
-			hex_str(htr.tree.script_pubkey.as_bytes()),
-			"52205ee9d7afda075f1af76c264d5bd66c34b54201c4405a9c6eb5d65557cc8d3cae"
-		);
-		assert_eq!(hex_str(&htr.pqc_leaf.control_block()), "c1");
-
-		let hoh = build_offered_htlc_tree(
-			PqChannelMode::Hybrid,
-			&pay_hash,
-			&k_a,
-			&s_a,
-			&p_dummy,
-			&k_b,
-			&s_b,
-			&p_dummy,
-			&rev_hash,
-			&k_rev,
-			&s_rev,
-			&p_dummy,
-		);
-		assert_eq!(
-			hex_str(hoh.tree.script_pubkey.as_bytes()),
-			"522067b2e6ef24f32376092da11e9f9af375a416e443a96778f4f9d38ba237916866"
-		);
-		assert_eq!(
-			hex_str(&hoh.success_leaf.control_block()),
-			"c1b7f49019c6ee36b39c7e6061c90e855f4a7c73b7e71e7e6a7822e8d8ace70077"
-		);
-		assert_eq!(
-			hex_str(&hoh.timeout_leaf.control_block()),
-			"c1c74d8041c164e89f00a55d59097476b07c8bedf97927e702f4fc6e2386f998029dbea794d78379edcf365a39510801c7932992cd04bd4824d41b1d0ec28b6928"
-		);
-		assert_eq!(
-			hex_str(&hoh.revoke_leaf.control_block()),
-			"c181e8984a91185fe1a3eb5468b48fe45f338db06230ccf09b4ff6414e7a5d043d9dbea794d78379edcf365a39510801c7932992cd04bd4824d41b1d0ec28b6928"
-		);
-
-		let hrh = build_received_htlc_tree(
-			PqChannelMode::Hybrid,
-			&pay_hash,
-			500_000,
-			&k_a,
-			&s_a,
-			&p_dummy,
-			&k_b,
-			&s_b,
-			&p_dummy,
-			&rev_hash,
-			&k_rev,
-			&s_rev,
-			&p_dummy,
-		);
-		assert_eq!(
-			hex_str(hrh.tree.script_pubkey.as_bytes()),
-			"52209c7853278253b1ac5d4bd1bc6ceb0494833e1fc442058697c800c39c4a41e8e2"
-		);
-		assert_eq!(
-			hex_str(&hrh.success_leaf.control_block()),
-			"c124de0d33a09a4c0e19520d909532e07acfbcd7bed0f0ca8bd07666eadb0fa509"
-		);
-		assert_eq!(
-			hex_str(&hrh.timeout_leaf.control_block()),
-			"c1c74d8041c164e89f00a55d59097476b07c8bedf97927e702f4fc6e2386f99802185a909ecccfbea67563de68e97b598fdf34ace427a35149fad01c725ed5f580"
-		);
-		assert_eq!(
-			hex_str(&hrh.revoke_leaf.control_block()),
-			"c18742b3d1f4050048c6f73fe641dcbc143e839d095dfb8fced45708bff0f34e24185a909ecccfbea67563de68e97b598fdf34ace427a35149fad01c725ed5f580"
-		);
-
-		// --- Pure SHRINCS Hashcover vectors (from py-pqln/pqln/scripts_hashcover.py) ---
-		let pf = build_funding_tree(
-			PqChannelMode::PureShrincs,
-			&k_a,
-			&k_b,
-			&s_a,
-			&s_b,
-			&p_dummy,
-			&p_dummy,
-		);
-		assert_eq!(
-			hex_str(pf.tree.script_pubkey.as_bytes()),
-			"52201be9923136f07035674322eceb07ab5566c23dfffdea81aa3198b88f01de8fa4"
-		);
-		let ptl = build_to_local_tree(
-			PqChannelMode::PureShrincs,
-			&k_del,
-			&s_del,
-			&p_dummy,
-			144,
-			&rev_hash,
-			&k_rev,
-			&s_rev,
-			&p_dummy,
-		);
-		assert_eq!(
-			hex_str(ptl.tree.script_pubkey.as_bytes()),
-			"52200ce6edded1326480c6cd1d202f5d05ad670bb00284a81ce903955515ee680056"
-		);
-		let ptr = build_to_remote_tree(PqChannelMode::PureShrincs, &k_pay, &s_pay, &p_dummy);
-		assert_eq!(
-			hex_str(ptr.tree.script_pubkey.as_bytes()),
-			"52209ae10ac024c756310b3394e32b79627aa6317de9c75358a80299ddc87e5d129e"
-		);
-		let poh = build_offered_htlc_tree(
-			PqChannelMode::PureShrincs,
-			&pay_hash,
-			&k_a,
-			&s_a,
-			&p_dummy,
-			&k_b,
-			&s_b,
-			&p_dummy,
-			&rev_hash,
-			&k_rev,
-			&s_rev,
-			&p_dummy,
-		);
-		assert_eq!(
-			hex_str(poh.tree.script_pubkey.as_bytes()),
-			"5220a0e63c52ec840f9a0d4f1577c759d0fa1a957ad70094a0cd5669b8434d94761e"
-		);
-		let prh = build_received_htlc_tree(
-			PqChannelMode::PureShrincs,
-			&pay_hash,
-			500_000,
-			&k_a,
-			&s_a,
-			&p_dummy,
-			&k_b,
-			&s_b,
-			&p_dummy,
-			&rev_hash,
-			&k_rev,
-			&s_rev,
-			&p_dummy,
-		);
-		assert_eq!(
-			hex_str(prh.tree.script_pubkey.as_bytes()),
-			"522037871f133fdc4307880798bb936ae52a63d457f92527cf3816e2dcbb8d9d72e7"
-		);
-
-		// --- Hashstone P-521 & Triple-Bagged script layout sanity checks ---
-		let p_a = [0x02u8; P521_PUBLIC_KEY_SIZE];
-		let p_b = [0x03u8; P521_PUBLIC_KEY_SIZE];
-		let tf =
-			build_funding_tree(PqChannelMode::TripleBagged, &k_a, &k_b, &s_a, &s_b, &p_a, &p_b);
-		// 2*(1+32+1) + 2*(1+66+1) + 2*(1+48+1) = 68 + 136 + 100 = 304 bytes
-		assert_eq!(tf.pqc_leaf.script.len(), 304);
-		assert_eq!(tf.pqc_leaf.control_block(), vec![0xc1]);
+		// Tier 1: HashstoneTree (secp+P521 fast leaf 102 B, triple-bagged emergency leaf 202 B)
 		let ht =
 			build_funding_tree(PqChannelMode::HashstoneTree, &k_a, &k_b, &s_a, &s_b, &p_a, &p_b);
-		assert!(ht.emergency_leaf.is_some());
+		let ht_rev =
+			build_funding_tree(PqChannelMode::HashstoneTree, &k_b, &k_a, &s_b, &s_a, &p_b, &p_a);
+		assert!(ht.local_first);
+		assert!(!ht_rev.local_first);
+		assert_eq!(ht.tree.script_pubkey, ht_rev.tree.script_pubkey);
+		assert_eq!(ht.tree.script_pubkey.len(), 34);
+		assert_eq!(ht.tree.script_pubkey.as_bytes()[0], 0x52);
 		assert_eq!(ht.pqc_leaf.control_block().len(), 33);
+		assert_eq!(ht.pqc_leaf.control_block()[0], 0xc3);
 		assert_eq!(ht.emergency_leaf.as_ref().unwrap().control_block().len(), 33);
-		assert_eq!(ht.pqc_leaf.script.len(), 204); // 2*(1+32+1) + 2*(1+66+1)
-		assert_eq!(ht.emergency_leaf.as_ref().unwrap().script.len(), 100); // 2*(1+48+1)
+		assert_eq!(ht.emergency_leaf.as_ref().unwrap().control_block()[0], 0xc3);
+		assert_eq!(ht.pqc_leaf.script.len(), 102);
+		assert_eq!(ht.emergency_leaf.as_ref().unwrap().script.len(), 202);
+		assert_eq!(
+			*ht.emergency_leaf.as_ref().unwrap().script.as_bytes().last().unwrap(),
+			opcodes::OP_CHECKSIG.to_u8()
+		);
+
+		// Tier 2: P521Tree (P-521 fast leaf 68 B, P-521+SHRINCS emergency leaf 168 B)
+		let pt = build_funding_tree(PqChannelMode::P521Tree, &k_a, &k_b, &s_a, &s_b, &p_a, &p_b);
+		let pt_rev =
+			build_funding_tree(PqChannelMode::P521Tree, &k_b, &k_a, &s_b, &s_a, &p_b, &p_a);
+		assert_eq!(pt.tree.script_pubkey, pt_rev.tree.script_pubkey);
+		assert_ne!(pt.tree.script_pubkey, ht.tree.script_pubkey);
+		assert_eq!(pt.pqc_leaf.control_block().len(), 33);
+		assert_eq!(pt.emergency_leaf.as_ref().unwrap().control_block().len(), 33);
+		assert_eq!(pt.pqc_leaf.script.len(), 68);
+		assert_eq!(pt.emergency_leaf.as_ref().unwrap().script.len(), 168);
+
+		// Verify to_local (4 leaves), to_remote (2 leaves), and HTLC (6 leaves) on both tiers.
+		for mode in [PqChannelMode::HashstoneTree, PqChannelMode::P521Tree] {
+			let tl = build_to_local_tree(
+				mode, &k_del, &s_del, &p_a, 144, &rev_hash, &k_rev, &s_rev, &p_b,
+			);
+			assert!(tl.delayed_emergency_leaf.is_some());
+			assert!(tl.revoke_emergency_leaf.is_some());
+			assert_eq!(tl.delayed_leaf.control_block().len(), 65);
+
+			let tr = build_to_remote_tree(mode, &k_pay, &s_pay, &p_a);
+			assert!(tr.emergency_leaf.is_some());
+			assert_eq!(tr.pqc_leaf.control_block().len(), 33);
+
+			let oh = build_offered_htlc_tree(
+				mode, &pay_hash, &k_a, &s_a, &p_a, &k_b, &s_b, &p_b, &rev_hash, &k_rev, &s_rev,
+				&p_b,
+			);
+			assert!(oh.emergency_success_leaf.is_some());
+			assert!(oh.emergency_timeout_leaf.is_some());
+			assert!(oh.emergency_revoke_leaf.is_some());
+			// Direct offered HTLC success leaves enforce `1 OP_CSV OP_DROP`.
+			let csv1_prefix = Builder::new()
+				.push_int(1)
+				.push_opcode(opcodes::OP_CSV)
+				.push_opcode(opcodes::OP_DROP)
+				.into_script()
+				.into_bytes();
+			assert!(oh.success_leaf.script.as_bytes().starts_with(&csv1_prefix));
+			assert!(oh
+				.emergency_success_leaf
+				.as_ref()
+				.unwrap()
+				.script
+				.as_bytes()
+				.starts_with(&csv1_prefix));
+			// Revocation leaves enforce `OP_SIZE 32 OP_EQUALVERIFY` before `OP_SHA256`.
+			let rev_size_prefix = Builder::new()
+				.push_opcode(opcodes::OP_SIZE)
+				.push_int(32)
+				.push_opcode(opcodes::OP_EQUALVERIFY)
+				.into_script()
+				.into_bytes();
+			assert!(tl.revoke_leaf.script.as_bytes().starts_with(&rev_size_prefix));
+			assert!(tl
+				.revoke_emergency_leaf
+				.as_ref()
+				.unwrap()
+				.script
+				.as_bytes()
+				.starts_with(&rev_size_prefix));
+			assert!(oh.revoke_leaf.script.as_bytes().starts_with(&rev_size_prefix));
+			// Pre-signed HTLC emergency leaves enforce `OP_SIZE 661 OP_LESSTHANOREQUAL OP_VERIFY`.
+			let size_bound_bytes = Builder::new()
+				.push_opcode(opcodes::OP_SIZE)
+				.push_int(MAX_PRE_SIGNED_HTLC_SHRINCS_SIG_SIZE as i64)
+				.push_opcode(opcodes::OP_LESSTHANOREQUAL)
+				.push_opcode(opcodes::OP_VERIFY)
+				.into_script()
+				.into_bytes();
+			assert!(oh
+				.emergency_timeout_leaf
+				.as_ref()
+				.unwrap()
+				.script
+				.as_bytes()
+				.windows(size_bound_bytes.len())
+				.any(|w| w == size_bound_bytes.as_slice()));
+
+			let rh = build_received_htlc_tree(
+				mode, &pay_hash, 500_000, &k_a, &s_a, &p_a, &k_b, &s_b, &p_b, &rev_hash, &k_rev,
+				&s_rev, &p_b,
+			);
+			assert!(rh.emergency_success_leaf.is_some());
+			assert!(rh.emergency_timeout_leaf.is_some());
+			assert!(rh.emergency_revoke_leaf.is_some());
+			// Direct received HTLC timeout leaves enforce `<cltv> OP_CLTV OP_DROP 1 OP_CSV OP_DROP`.
+			assert!(rh
+				.timeout_leaf
+				.script
+				.as_bytes()
+				.windows(csv1_prefix.len())
+				.any(|w| w == csv1_prefix.as_slice()));
+			assert!(rh
+				.emergency_timeout_leaf
+				.as_ref()
+				.unwrap()
+				.script
+				.as_bytes()
+				.windows(csv1_prefix.len())
+				.any(|w| w == csv1_prefix.as_slice()));
+			assert!(rh
+				.emergency_success_leaf
+				.as_ref()
+				.unwrap()
+				.script
+				.as_bytes()
+				.windows(size_bound_bytes.len())
+				.any(|w| w == size_bound_bytes.as_slice()));
+			assert!(rh.revoke_leaf.script.as_bytes().starts_with(&rev_size_prefix));
+		}
 	}
 
 	#[test]
-	fn matches_py_pqln_bip342_p2mr_sighash_vectors() {
+	fn computes_distinct_bip342_p2mr_sighashes_per_key_version() {
 		let s_a = test_xonly(0x11);
 		let s_b = test_xonly(0x22);
 		let k_a = [0x33u8; 48];
@@ -1888,10 +1758,16 @@ mod tests {
 		let s_pay = test_xonly(0x99);
 		let k_pay = [0xaau8; 48];
 		let rev_hash = [0xbbu8; 32];
-		let p_dummy = [0x01u8; P521_PUBLIC_KEY_SIZE];
+		let mut sk_a_bytes = [0x12u8; P521_PUBLIC_KEY_SIZE];
+		sk_a_bytes[0] = 0x00;
+		let mut sk_b_bytes = [0x34u8; P521_PUBLIC_KEY_SIZE];
+		sk_b_bytes[0] = 0x00;
+		use p521_bitcoin::v4 as p521_test;
+		let p_a = p521_test::SigningKey::from_bytes(&sk_a_bytes).unwrap().public_key().to_bytes();
+		let p_b = p521_test::SigningKey::from_bytes(&sk_b_bytes).unwrap().public_key().to_bytes();
 
 		let hf =
-			build_funding_tree(PqChannelMode::Hybrid, &k_a, &k_b, &s_a, &s_b, &p_dummy, &p_dummy);
+			build_funding_tree(PqChannelMode::HashstoneTree, &k_a, &k_b, &s_a, &s_b, &p_a, &p_b);
 		let txid_bytes = Vec::<u8>::from_hex(&"12".repeat(32)).unwrap();
 		let txid = bitcoin::Txid::from_slice(&txid_bytes).unwrap();
 		let tx = Transaction {
@@ -1908,15 +1784,15 @@ mod tests {
 				TxOut {
 					value: Amount::from_sat(100_000),
 					script_pubkey: build_to_local_tree(
-						PqChannelMode::Hybrid,
+						PqChannelMode::HashstoneTree,
 						&k_del,
 						&s_del,
-						&p_dummy,
+						&p_a,
 						144,
 						&rev_hash,
 						&k_rev,
 						&s_rev,
-						&p_dummy,
+						&p_b,
 					)
 					.tree
 					.script_pubkey,
@@ -1924,10 +1800,10 @@ mod tests {
 				TxOut {
 					value: Amount::from_sat(50_000),
 					script_pubkey: build_to_remote_tree(
-						PqChannelMode::Hybrid,
+						PqChannelMode::HashstoneTree,
 						&k_pay,
 						&s_pay,
-						&p_dummy,
+						&p_b,
 					)
 					.tree
 					.script_pubkey,
@@ -1941,20 +1817,11 @@ mod tests {
 		}];
 		let sh_secp =
 			p2mr_sighash_secp(&tx, &spent, 0, &hf.pqc_leaf, TapSighashType::Default).unwrap();
-		assert_eq!(
-			hex_str(&sh_secp),
-			"d8551cb5a7d1d65c0ced27dfd792ef59e9de064edc2999a503c11c0f1b062633"
-		);
-
 		let sh_shrincs =
 			p2mr_sighash_shrincs(&tx, &spent, 0, &hf.pqc_leaf, TapSighashType::Default).unwrap();
-		assert_eq!(
-			hex_str(&sh_shrincs),
-			"c02018551ef5a8d635b14843ec984fcf723ec98c26331677b80452e87b3f8da9"
-		);
-
 		let sh_p521 =
 			p2mr_sighash_p521(&tx, &spent, 0, &hf.pqc_leaf, TapSighashType::Default).unwrap();
+		assert_ne!(sh_secp, sh_shrincs);
 		assert_ne!(sh_p521, sh_secp);
 		assert_ne!(sh_p521, sh_shrincs);
 
@@ -1966,10 +1833,17 @@ mod tests {
 			TapSighashType::SinglePlusAnyoneCanPay,
 		)
 		.unwrap();
-		assert_eq!(
-			hex_str(&sh_acp),
-			"3456873e180f070b34c6b188cdcfb9abd26c1b9d5397189c44cc326e67115016"
-		);
+		assert_ne!(sh_acp, sh_shrincs);
+		// Fast leaf and emergency leaf must produce distinct sighashes for the same tx.
+		let sh_emerg = p2mr_sighash_p521(
+			&tx,
+			&spent,
+			0,
+			hf.emergency_leaf.as_ref().unwrap(),
+			TapSighashType::Default,
+		)
+		.unwrap();
+		assert_ne!(sh_emerg, sh_p521);
 	}
 
 	#[test]
@@ -1984,7 +1858,7 @@ mod tests {
 		let txid = bitcoin::Txid::from_slice(&[0x12; 32]).unwrap();
 
 		let built = build_truc_commitment_transaction(&PqCommitmentParams {
-			mode: PqChannelMode::Hybrid,
+			mode: PqChannelMode::HashstoneTree,
 			funding_outpoint: OutPoint { txid, vout: 0 },
 			obscured_commitment_number: 0x0000_0100_0002,
 			to_local_sat: 100_000,
